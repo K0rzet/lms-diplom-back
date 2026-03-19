@@ -22,10 +22,27 @@ enum QuestionType {
   TEXT
 }
 
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
 enum TestStatus {
   DRAFT
   PUBLISHED
   COMPLETED
+}
+
+enum AssignmentResponseType {
+  TEXT_WITH_FILE
+  FILE_ONLY
+}
+
+enum SubmissionStatus {
+  SUBMITTED
+  AI_GRADED
+  GRADED
 }
 
 model User {
@@ -48,16 +65,18 @@ model User {
   chatMessages  ChatMessage[]
   notifications Notification[]
   lessonProgress LessonProgress[]
+  assignmentSubmissions AssignmentSubmission[]
 
   @@map("users")
 }
 
 model Course {
-  id          String   @id @default(cuid())
+  id          String       @id @default(cuid())
   title       String
   description String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status      CourseStatus @default(DRAFT)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
 
   // Relations
   creatorId String
@@ -77,9 +96,10 @@ model Module {
   updatedAt   DateTime @updatedAt
 
   // Relations
-  courseId String
-  course   Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
-  lessons  Lesson[]
+  courseId     String
+  course       Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lessons      Lesson[]
+  assignments  Assignment[]
 
   @@map("modules")
 }
@@ -93,12 +113,29 @@ model Lesson {
   updatedAt   DateTime @updatedAt
 
   // Relations
-  moduleId String
-  module   Module @relation(fields: [moduleId], references: [id], onDelete: Cascade)
-  tests    Test[]
-  progress LessonProgress[]
+  moduleId    String
+  module      Module @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  tests       Test[]
+  progress    LessonProgress[]
+  attachments LessonAttachment[]
 
   @@map("lessons")
+}
+
+model LessonAttachment {
+  id           String   @id @default(cuid())
+  filename     String
+  originalName String
+  mimeType     String
+  size         Int
+  url          String
+  createdAt    DateTime @default(now())
+
+  // Relations
+  lessonId String
+  lesson   Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@map("lesson_attachments")
 }
 
 model Test {
@@ -106,6 +143,7 @@ model Test {
   title       String
   description String?
   status      TestStatus @default(DRAFT)
+  maxAttempts Int?
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
 
@@ -148,6 +186,7 @@ model Answer {
   question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
   attemptId  String
   attempt    TestAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  files      AnswerFile[]
 
   @@map("answers")
 }
@@ -219,6 +258,72 @@ model Notification {
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("notifications")
+}
+
+// Задания
+model Assignment {
+  id           String                 @id @default(cuid())
+  title        String
+  description  String?
+  responseType AssignmentResponseType @default(TEXT_WITH_FILE)
+  order        Int
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  moduleId    String
+  module      Module                @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  submissions AssignmentSubmission[]
+
+  @@map("assignments")
+}
+
+model AssignmentSubmission {
+  id        String           @id @default(cuid())
+  text      String?
+  grade     Float?
+  feedback  String?
+  status    SubmissionStatus @default(SUBMITTED)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  userId       String
+  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignmentId String
+  assignment   Assignment          @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  files        SubmissionFile[]
+
+  @@unique([userId, assignmentId])
+  @@map("assignment_submissions")
+}
+
+model SubmissionFile {
+  id           String   @id @default(cuid())
+  filename     String
+  originalName String
+  mimeType     String
+  size         Int
+  url          String
+  createdAt    DateTime @default(now())
+
+  submissionId String
+  submission   AssignmentSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@map("submission_files")
+}
+
+model AnswerFile {
+  id           String   @id @default(cuid())
+  filename     String
+  originalName String
+  mimeType     String
+  size         Int
+  url          String
+  createdAt    DateTime @default(now())
+
+  answerId String
+  answer   Answer @relation(fields: [answerId], references: [id], onDelete: Cascade)
+
+  @@map("answer_files")
 }
 
 // Прогресс прохождения уроков

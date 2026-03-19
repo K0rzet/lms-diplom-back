@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/commo
 import { PrismaService } from '../prisma/prisma.service';
 import { AIService } from '../ai/ai.service';
 import { CreateTestDto } from './dto/create-test.dto';
+import { UpdateTestDto } from './dto/update-test.dto';
 import { CreateQuestionDto } from './dto/create-question.dto';
 import { SubmitTestDto } from './dto/submit-test.dto';
 import { TestStatus, QuestionType } from '@prisma/client';
@@ -91,6 +92,22 @@ export class TestsService {
     });
   }
 
+  async updateTest(id: string, dto: UpdateTestDto, userId: string) {
+    const test = await this.prisma.test.findUnique({
+      where: { id },
+      include: { lesson: { include: { module: { include: { course: true } } } } },
+    });
+    if (!test) throw new NotFoundException('Тест не найден');
+    if (test.lesson.module.course.creatorId !== userId) {
+      throw new ForbiddenException('Нет прав');
+    }
+    const data: Record<string, unknown> = {};
+    if (dto.title !== undefined) data.title = dto.title;
+    if (dto.description !== undefined) data.description = dto.description;
+    if (dto.maxAttempts !== undefined) data.maxAttempts = dto.maxAttempts;
+    return this.prisma.test.update({ where: { id }, data });
+  }
+
   async createQuestion(createQuestionDto: CreateQuestionDto, testId: string, userId: string) {
     const test = await this.prisma.test.findUnique({
       where: { id: testId },
@@ -127,72 +144,46 @@ export class TestsService {
     const test = await this.prisma.test.findUnique({
       where: { id: testId },
       include: {
-        lesson: {
-          include: {
-            module: {
-              include: {
-                course: true,
-              },
-            },
-          },
-        },
+        lesson: { include: { module: { include: { course: true } } } },
       },
     });
 
-    if (!test) {
-      throw new NotFoundException('Тест не найден');
-    }
-
+    if (!test) throw new NotFoundException('Тест не найден');
     if (test.status !== TestStatus.PUBLISHED) {
       throw new ForbiddenException('Тест еще не опубликован');
     }
 
-    // Check if user is enrolled in the course
     const enrollment = await this.prisma.enrollment.findUnique({
-      where: {
-        userId_courseId: {
-          userId,
-          courseId: test.lesson.module.course.id,
-        },
-      },
+      where: { userId_courseId: { userId, courseId: test.lesson.module.course.id } },
+    });
+    if (!enrollment) throw new ForbiddenException('Вы не записаны на этот курс');
+
+    const activeAttempt = await this.prisma.testAttempt.findFirst({
+      where: { userId, testId, completed: false },
+    });
+    if (activeAttempt) return activeAttempt;
+
+    const completedCount = await this.prisma.testAttempt.count({
+      where: { userId, testId, completed: true },
     });
 
-    if (!enrollment) {
-      throw new ForbiddenException('Вы не записаны на этот курс');
-    }
-
-    // Check if user already has an attempt
-    const existingAttempt = await this.prisma.testAttempt.findFirst({
-      where: {
-        userId,
-        testId,
-      },
-    });
-
-    if (existingAttempt) {
-      return existingAttempt;
+    if (test.maxAttempts !== null && completedCount >= test.maxAttempts) {
+      throw new ForbiddenException(
+        `Достигнут лимит попыток (${test.maxAttempts}). Больше попыток нет.`,
+      );
     }
 
     return this.prisma.testAttempt.create({
-      data: {
-        userId,
-        testId,
-      },
+      data: { userId, testId },
     });
   }
 
   async submitTest(testId: string, submitTestDto: SubmitTestDto, userId: string) {
     const attempt = await this.prisma.testAttempt.findFirst({
-      where: {
-        userId,
-        testId,
-      },
+      where: { userId, testId, completed: false },
       include: {
         test: {
-          include: {
-            questions: true,
-            lesson: true,
-          },
+          include: { questions: true, lesson: true },
         },
       },
     });
@@ -207,9 +198,8 @@ export class TestsService {
 
     let totalScore = 0;
     let correctAnswers = 0;
-    const testResults: { question: string; studentAnswer: string; isCorrect: boolean }[] = [];
+    const textAnswerIds: string[] = [];
 
-    // Process answers
     for (const answerData of submitTestDto.answers) {
       const question = attempt.test.questions.find(q => q.id === answerData.questionId);
       if (!question) continue;
@@ -218,90 +208,109 @@ export class TestsService {
       let feedback = '';
       let partialScore = 0;
 
-      // Check answer based on question type
       if (question.type === QuestionType.MULTIPLE_CHOICE) {
-        const correctAnswer = JSON.parse(question.correctAnswer);
+        let correctAnswer: string;
+        try { correctAnswer = JSON.parse(question.correctAnswer); } catch { correctAnswer = question.correctAnswer; }
         isCorrect = answerData.answer === correctAnswer;
-        feedback = isCorrect 
-          ? '✅ Правильный ответ!' 
+        feedback = isCorrect
+          ? '✅ Правильный ответ!'
           : `❌ Неправильный ответ. Правильный: ${correctAnswer}`;
         partialScore = isCorrect ? 100 : 0;
       } else if (question.type === QuestionType.TRUE_FALSE) {
-        const correctAnswer = JSON.parse(question.correctAnswer);
-        isCorrect = answerData.answer === correctAnswer.toString();
-        feedback = isCorrect 
-          ? '✅ Правильный ответ!' 
+        let correctAnswer: string;
+        try { correctAnswer = JSON.parse(question.correctAnswer)?.toString(); } catch { correctAnswer = question.correctAnswer; }
+        isCorrect = answerData.answer === correctAnswer;
+        feedback = isCorrect
+          ? '✅ Правильный ответ!'
           : '❌ Неправильный ответ.';
         partialScore = isCorrect ? 100 : 0;
       } else if (question.type === QuestionType.TEXT) {
-        // Use AI to evaluate text answers
-        const evaluation = await this.aiService.evaluateTextAnswer(
-          question.text,
-          answerData.answer,
-          question.correctAnswer,
-          attempt.test.lesson?.content || undefined,
-        );
-        
-        isCorrect = evaluation.isCorrect;
-        partialScore = evaluation.score;
-        feedback = `${evaluation.feedback}\n\n💡 Рекомендации: ${evaluation.suggestions.join(', ')}`;
+        feedback = '⏳ Ожидает AI-проверки';
+        partialScore = 0;
       }
 
-      if (isCorrect) {
-        correctAnswers++;
-      }
+      if (isCorrect) correctAnswers++;
       totalScore += partialScore;
 
-      testResults.push({
-        question: question.text,
-        studentAnswer: answerData.answer,
-        isCorrect,
-      });
-
-      await this.prisma.answer.create({
+      const answer = await this.prisma.answer.create({
         data: {
           text: answerData.answer,
-          isCorrect,
+          isCorrect: question.type === QuestionType.TEXT ? null : isCorrect,
           feedback,
           questionId: answerData.questionId,
           attemptId: attempt.id,
         },
       });
+
+      if (question.type === QuestionType.TEXT) {
+        textAnswerIds.push(answer.id);
+      }
     }
 
-    const score = totalScore / attempt.test.questions.length;
-
-    // Generate AI recommendations
-    const recommendations = await this.aiService.generateRecommendations(
-      testResults,
-      attempt.test.title,
-    );
+    const nonTextCount = attempt.test.questions.filter(q => q.type !== QuestionType.TEXT).length;
+    const score = nonTextCount > 0 ? totalScore / nonTextCount : 0;
 
     const result = await this.prisma.testAttempt.update({
       where: { id: attempt.id },
-      data: {
-        score,
-        completed: true,
-      },
+      data: { score, completed: true },
       include: {
-        answers: {
-          include: {
-            question: true,
-          },
-        },
+        answers: { include: { question: true } },
       },
     });
 
-    return {
-      ...result,
-      recommendations,
-      summary: {
-        totalQuestions: attempt.test.questions.length,
-        correctAnswers,
-        score: Math.round(score),
-        passed: score >= 60,
+    if (textAnswerIds.length > 0) {
+      this.evaluateTextAnswersInBackground(attempt.id, attempt.test.lesson?.content || undefined).catch(() => {});
+    }
+
+    return result;
+  }
+
+  private async evaluateTextAnswersInBackground(attemptId: string, lessonContent?: string) {
+    const attempt = await this.prisma.testAttempt.findUnique({
+      where: { id: attemptId },
+      include: {
+        test: { include: { questions: true } },
+        answers: { include: { question: true } },
       },
-    };
+    });
+    if (!attempt) return;
+
+    let updatedScore = 0;
+    let totalQuestions = attempt.test.questions.length;
+
+    for (const answer of attempt.answers) {
+      if (answer.question.type === QuestionType.TEXT && answer.isCorrect === null) {
+        try {
+          const evaluation = await this.aiService.evaluateTextAnswer(
+            answer.question.text,
+            answer.text,
+            answer.question.correctAnswer,
+            lessonContent,
+          );
+          await this.prisma.answer.update({
+            where: { id: answer.id },
+            data: {
+              isCorrect: evaluation.isCorrect,
+              feedback: `${evaluation.feedback}\n\n💡 Рекомендации: ${evaluation.suggestions.join(', ')}`,
+            },
+          });
+          updatedScore += evaluation.score;
+        } catch {
+          await this.prisma.answer.update({
+            where: { id: answer.id },
+            data: { feedback: '⚠️ AI-проверка не удалась. Ожидает ручной проверки.' },
+          });
+        }
+      } else {
+        updatedScore += answer.isCorrect ? 100 : 0;
+      }
+    }
+
+    const finalScore = totalQuestions > 0 ? updatedScore / totalQuestions : 0;
+    await this.prisma.testAttempt.update({
+      where: { id: attemptId },
+      data: { score: finalScore },
+    });
   }
 
   // Генерация вопросов с помощью AI
@@ -338,6 +347,64 @@ export class TestsService {
     return questions;
   }
 
+  async getMyAttempts(testId: string, userId: string) {
+    return this.prisma.testAttempt.findMany({
+      where: { testId, userId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        score: true,
+        completed: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+  }
+
+  async getAttemptById(attemptId: string, userId: string) {
+    const attempt = await this.prisma.testAttempt.findUnique({
+      where: { id: attemptId },
+      include: {
+        test: {
+          include: {
+            questions: true,
+            lesson: { include: { module: { include: { course: { select: { id: true, title: true } } } } } },
+          },
+        },
+        answers: {
+          include: { question: true, files: true },
+        },
+      },
+    });
+    if (!attempt) throw new NotFoundException('Попытка не найдена');
+    if (attempt.userId !== userId) throw new ForbiddenException('Нет доступа');
+    return attempt;
+  }
+
+  async generateRecommendationsForAttempt(attemptId: string, userId: string) {
+    const attempt = await this.prisma.testAttempt.findUnique({
+      where: { id: attemptId },
+      include: {
+        test: { include: { questions: true } },
+        answers: { include: { question: true } },
+      },
+    });
+    if (!attempt) throw new NotFoundException('Попытка не найдена');
+    if (attempt.userId !== userId) throw new ForbiddenException('Нет доступа');
+
+    const testResults = attempt.answers.map(a => ({
+      question: a.question.text,
+      studentAnswer: a.text,
+      isCorrect: a.isCorrect ?? false,
+    }));
+
+    const recommendations = await this.aiService.generateRecommendations(
+      testResults,
+      attempt.test.title,
+    );
+    return { recommendations };
+  }
+
   async getTestResults(testId: string, userId: string) {
     const attempt = await this.prisma.testAttempt.findFirst({
       where: {
@@ -353,6 +420,7 @@ export class TestsService {
         answers: {
           include: {
             question: true,
+            files: true,
           },
         },
       },
@@ -363,5 +431,36 @@ export class TestsService {
     }
 
     return attempt;
+  }
+
+  async uploadAnswerFile(answerId: string, file: Express.Multer.File, userId: string) {
+    const answer = await this.prisma.answer.findUnique({
+      where: { id: answerId },
+      include: { attempt: true },
+    });
+    if (!answer) throw new NotFoundException('Ответ не найден');
+    if (answer.attempt.userId !== userId) {
+      throw new ForbiddenException('Нет прав');
+    }
+
+    const originalName = (() => {
+      try { return Buffer.from(file.originalname, 'latin1').toString('utf8'); }
+      catch { return file.originalname; }
+    })();
+
+    const rel = file.path.replace(/\\/g, '/');
+    const idx = rel.indexOf('uploads/');
+    const url = `/${rel.substring(idx)}`;
+
+    return this.prisma.answerFile.create({
+      data: {
+        filename: file.filename,
+        originalName,
+        mimeType: file.mimetype,
+        size: file.size,
+        url,
+        answerId,
+      },
+    });
   }
 }

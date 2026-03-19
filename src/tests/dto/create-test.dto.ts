@@ -1,4 +1,4 @@
-import { IsString, IsOptional } from 'class-validator';
+import { IsString, IsOptional, IsInt, Min } from 'class-validator';
 
 export class CreateTestDto {
   @IsString()
@@ -7,4 +7,9 @@ export class CreateTestDto {
   @IsString()
   @IsOptional()
   description?: string;
+
+  @IsInt()
+  @Min(1)
+  @IsOptional()
+  maxAttempts?: number;
 }

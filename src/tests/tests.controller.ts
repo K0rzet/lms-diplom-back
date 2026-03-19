@@ -6,13 +6,27 @@ import {
   Patch,
   Param,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
   Request,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { diskStorage } from 'multer';
+import { extname } from 'path';
 import { TestsService } from './tests.service';
 import { CreateTestDto } from './dto/create-test.dto';
+import { UpdateTestDto } from './dto/update-test.dto';
 import { CreateQuestionDto } from './dto/create-question.dto';
 import { SubmitTestDto } from './dto/submit-test.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+
+const answerFileStorage = diskStorage({
+  destination: './uploads/submissions',
+  filename: (_req, file, cb) => {
+    const suffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    cb(null, `${suffix}${extname(file.originalname)}`);
+  },
+});
 
 @Controller('tests')
 export class TestsController {
@@ -33,10 +47,22 @@ export class TestsController {
     return this.testsService.findOne(id);
   }
 
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard)
+  updateTest(@Param('id') id: string, @Body() dto: UpdateTestDto, @Request() req) {
+    return this.testsService.updateTest(id, dto, req.user.userId);
+  }
+
   @Patch(':id/publish')
   @UseGuards(JwtAuthGuard)
   publishTest(@Param('id') id: string, @Request() req) {
     return this.testsService.publishTest(id, req.user.userId);
+  }
+
+  @Get(':id/my-attempts')
+  @UseGuards(JwtAuthGuard)
+  getMyAttempts(@Param('id') testId: string, @Request() req) {
+    return this.testsService.getMyAttempts(testId, req.user.userId);
   }
 
   @Post(':testId/questions')
@@ -61,6 +87,18 @@ export class TestsController {
     return this.testsService.submitTest(testId, submitTestDto, req.user.userId);
   }
 
+  @Get('attempts/:attemptId')
+  @UseGuards(JwtAuthGuard)
+  getAttemptById(@Param('attemptId') attemptId: string, @Request() req) {
+    return this.testsService.getAttemptById(attemptId, req.user.userId);
+  }
+
+  @Get('attempts/:attemptId/recommendations')
+  @UseGuards(JwtAuthGuard)
+  getRecommendations(@Param('attemptId') attemptId: string, @Request() req) {
+    return this.testsService.generateRecommendationsForAttempt(attemptId, req.user.userId);
+  }
+
   @Get(':id/results')
   @UseGuards(JwtAuthGuard)
   getTestResults(@Param('id') testId: string, @Request() req) {
@@ -75,5 +113,16 @@ export class TestsController {
     @Request() req,
   ) {
     return this.testsService.generateQuestions(lessonId, req.user.userId, body.count || 5);
+  }
+
+  @Post('answers/:answerId/files')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(FileInterceptor('file', { storage: answerFileStorage, limits: { fileSize: 50 * 1024 * 1024 } }))
+  uploadAnswerFile(
+    @Param('answerId') answerId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Request() req,
+  ) {
+    return this.testsService.uploadAnswerFile(answerId, file, req.user.userId);
   }
 }

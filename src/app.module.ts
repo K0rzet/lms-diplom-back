@@ -13,6 +13,8 @@ import { EmbedModule } from './embed/embed.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { AdminModule } from './admin/admin.module';
+import { UploadsModule } from './uploads/uploads.module';
+import { AssignmentsModule } from './assignments/assignments.module';
 
 @Module({
   imports: [
@@ -30,6 +32,8 @@ import { AdminModule } from './admin/admin.module';
     NotificationsModule,
     AnalyticsModule,
     AdminModule,
+    UploadsModule,
+    AssignmentsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -6,7 +6,7 @@ interface AIMessage {
   content: string;
 }
 
-interface GeneratedQuestion {
+export interface GeneratedQuestion {
   text: string;
   type: 'MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'TEXT';
   options: string[];
@@ -16,7 +16,7 @@ interface GeneratedQuestion {
 
 interface TextAnswerEvaluation {
   isCorrect: boolean;
-  score: number; // 0-100
+  score: number;
   feedback: string;
   suggestions: string[];
 }
@@ -24,29 +24,25 @@ interface TextAnswerEvaluation {
 @Injectable()
 export class AIService {
   private readonly logger = new Logger(AIService.name);
-  private readonly apiKey: string;
   private readonly apiUrl: string;
   private readonly model: string;
 
   constructor(private configService: ConfigService) {
-    this.apiKey = this.configService.get<string>('OPENAI_API_KEY') || '';
-    this.apiUrl = this.configService.get<string>('OPENAI_API_URL') || 'https://api.openai.com/v1/chat/completions';
-    this.model = this.configService.get<string>('OPENAI_MODEL') || 'gpt-3.5-turbo';
+    this.apiUrl =
+      this.configService.get<string>('OLLAMA_API_URL') ||
+      'http://localhost:11434/v1/chat/completions';
+    this.model =
+      this.configService.get<string>('OLLAMA_MODEL') || 'llama3';
   }
 
-  private async callOpenAI(messages: AIMessage[], temperature: number = 0.7): Promise<string> {
-    if (!this.apiKey) {
-      this.logger.warn('OpenAI API ключ не настроен, используется заглушка');
-      return this.getFallbackResponse(messages);
-    }
-
+  private async callAI(
+    messages: AIMessage[],
+    temperature = 0.7,
+  ): Promise<string> {
     try {
       const response = await fetch(this.apiUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.apiKey}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: this.model,
           messages,
@@ -56,13 +52,13 @@ export class AIService {
       });
 
       if (!response.ok) {
-        throw new Error(`OpenAI API error: ${response.status}`);
+        throw new Error(`Ollama API error: ${response.status}`);
       }
 
       const data = await response.json();
-      return data.choices[0]?.message?.content || '';
+      return data.choices?.[0]?.message?.content || '';
     } catch (error) {
-      this.logger.error('Ошибка вызова OpenAI API:', error);
+      this.logger.error('Ошибка вызова Ollama API:', error);
       return this.getFallbackResponse(messages);
     }
   }
@@ -91,27 +87,26 @@ export class AIService {
     userMessage: string,
     context?: { courseTitle?: string; lessonTitle?: string; previousMessages?: AIMessage[] }
   ): Promise<string> {
-    const systemPrompt = `Ты — AI-ассистент образовательной платформы EduMind Assistant. 
-Твоя задача — помогать студентам с учебными вопросами, объяснять сложные темы простым языком, мотивировать к обучению.
+    const contextLines = [
+      context?.courseTitle ? `Текущий курс: ${context.courseTitle}` : '',
+      context?.lessonTitle ? `Текущий урок: ${context.lessonTitle}` : '',
+    ].filter(Boolean).join('\n');
 
-Правила:
-1. Отвечай на русском языке
-2. Будь дружелюбным и поддерживающим
-3. Давай конкретные и полезные ответы
-4. Если вопрос касается конкретного курса или урока, используй контекст
-5. Используй эмодзи для улучшения читаемости
-6. Если не знаешь ответа, честно скажи об этом
+    const systemPrompt = `You are an AI assistant for the EduMind Assistant educational platform.
+You MUST ALWAYS respond ONLY in Russian language (Русский). This is a hard requirement — never use English or any other language in your responses.
+Use Markdown formatting: **bold**, *italic*, headings (##, ###), lists (-, 1.), code blocks (\`\`\`language) and inline code (\`).
+Be friendly, supportive, give specific and useful answers. Structure long answers with headings and lists.
+${contextLines}`;
 
-${context?.courseTitle ? `Текущий курс: ${context.courseTitle}` : ''}
-${context?.lessonTitle ? `Текущий урок: ${context.lessonTitle}` : ''}`;
+    const wrappedMessage = `${userMessage}\n\n[Отвечай на русском языке. Respond in Russian.]`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
       ...(context?.previousMessages || []),
-      { role: 'user', content: userMessage },
+      { role: 'user', content: wrappedMessage },
     ];
 
-    return this.callOpenAI(messages, 0.7);
+    return this.callAI(messages, 0.7);
   }
 
   /**
@@ -123,27 +118,28 @@ ${context?.lessonTitle ? `Текущий урок: ${context.lessonTitle}` : ''}
     questionCount: number = 5,
     questionTypes: ('MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'TEXT')[] = ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT']
   ): Promise<GeneratedQuestion[]> {
-    const systemPrompt = `Ты — генератор тестовых вопросов для образовательной платформы.
-Создай ${questionCount} вопросов на основе предоставленного учебного материала.
+    const systemPrompt = `You are a test question generator for an educational platform. ALL text content (questions, options, explanations) MUST be in Russian language.
+Create ${questionCount} questions based on the provided study material.
 
-Требования:
-1. Вопросы должны проверять понимание ключевых концепций
-2. Сложность должна быть средней
-3. Каждый вопрос должен иметь объяснение правильного ответа
-4. Типы вопросов: ${questionTypes.join(', ')}
+Requirements:
+1. Questions must test understanding of key concepts
+2. Medium difficulty
+3. Each question must have an explanation
+4. Question types: ${questionTypes.join(', ')}
+5. ALL text values MUST be written in Russian
 
-Формат ответа — JSON массив:
+Response format — JSON array:
 [
   {
-    "text": "Текст вопроса",
+    "text": "Текст вопроса на русском",
     "type": "MULTIPLE_CHOICE" | "TRUE_FALSE" | "TEXT",
-    "options": ["Вариант A", "Вариант B", "Вариант C", "Вариант D"], // для MULTIPLE_CHOICE
-    "correctAnswer": "Правильный ответ",
-    "explanation": "Объяснение почему этот ответ правильный"
+    "options": ["Вариант А", "Вариант Б", "Вариант В", "Вариант Г"],
+    "correctAnswer": "Правильный ответ на русском",
+    "explanation": "Объяснение на русском"
   }
 ]
 
-ВАЖНО: Верни ТОЛЬКО валидный JSON массив без дополнительного текста.`;
+IMPORTANT: Return ONLY valid JSON array. All string values in Russian.`;
 
     const userPrompt = `Урок: "${lessonTitle}"
 
@@ -157,7 +153,7 @@ ${lessonContent}
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callOpenAI(messages, 0.5);
+    const response = await this.callAI(messages, 0.5);
 
     try {
       // Пытаемся извлечь JSON из ответа
@@ -215,22 +211,22 @@ ${lessonContent}
     correctAnswer: string,
     lessonContext?: string
   ): Promise<TextAnswerEvaluation> {
-    const systemPrompt = `Ты — эксперт по оценке учебных ответов. Оцени ответ студента.
+    const systemPrompt = `You are an expert at evaluating student answers. You MUST write all text values (feedback, suggestions) in Russian language ONLY.
 
-Критерии оценки:
-1. Правильность — соответствие эталонному ответу по смыслу
-2. Полнота — насколько полно раскрыта тема
-3. Понимание — демонстрирует ли студент понимание материала
+Evaluation criteria:
+1. Correctness — match with the reference answer
+2. Completeness — how fully the topic is covered
+3. Understanding — does the student demonstrate understanding
 
-Формат ответа — JSON:
+Response format — JSON only:
 {
   "isCorrect": true/false,
   "score": 0-100,
-  "feedback": "Подробный комментарий к ответу",
-  "suggestions": ["Рекомендация 1", "Рекомендация 2"]
+  "feedback": "Подробный комментарий на русском языке",
+  "suggestions": ["Рекомендация на русском 1", "Рекомендация на русском 2"]
 }
 
-ВАЖНО: Верни ТОЛЬКО валидный JSON без дополнительного текста.`;
+IMPORTANT: Return ONLY valid JSON without extra text. All string values MUST be in Russian.`;
 
     const userPrompt = `Вопрос: ${question}
 
@@ -247,7 +243,7 @@ ${lessonContext ? `Контекст урока: ${lessonContext}` : ''}
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callOpenAI(messages, 0.3);
+    const response = await this.callAI(messages, 0.3);
 
     try {
       const jsonMatch = response.match(/\{[\s\S]*\}/);
@@ -286,15 +282,15 @@ ${lessonContext ? `Контекст урока: ${lessonContext}` : ''}
     const totalCount = testResults.length;
     const percentage = Math.round((correctCount / totalCount) * 100);
 
-    const systemPrompt = `Ты — образовательный консультант. Проанализируй результаты теста студента и дай персонализированные рекомендации.
+    const systemPrompt = `You are an educational consultant. You MUST ALWAYS respond ONLY in Russian language (Русский). Never use English.
+Analyze the student's test results and give personalized recommendations in Russian.
+Use Markdown formatting. Be positive and motivating.
 
-Формат ответа:
-1. Краткая оценка результата
-2. Сильные стороны
-3. Области для улучшения
-4. Конкретные рекомендации по изучению материала
-
-Будь позитивным и мотивирующим!`;
+Format:
+1. Brief assessment
+2. Strengths
+3. Areas for improvement
+4. Specific study recommendations`;
 
     const userPrompt = `Урок: "${lessonTitle}"
 Результат: ${correctCount}/${totalCount} (${percentage}%)
@@ -302,14 +298,44 @@ ${lessonContext ? `Контекст урока: ${lessonContext}` : ''}
 Детали ответов:
 ${testResults.map((r, i) => `${i + 1}. ${r.isCorrect ? '✓' : '✗'} ${r.question.substring(0, 50)}...`).join('\n')}
 
-Составь рекомендации для студента.`;
+Составь рекомендации для студента. [Отвечай на русском языке.]`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ];
 
-    return this.callOpenAI(messages, 0.7);
+    return this.callAI(messages, 0.7);
+  }
+
+  async generateLessonContent(topic: string, description?: string): Promise<string> {
+    const systemPrompt = `You are an experienced teacher creating study materials. Create lesson content in HTML format.
+ALL content MUST be written in Russian language (Русский). Never use English in the output.
+
+Requirements:
+- Use tags: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <blockquote>, <pre><code>
+- Do NOT use <h1>
+- Structure: introduction, main concepts, examples, conclusion
+- Length: 800-1500 words
+- Language: Russian ONLY
+- Add code examples if the topic is technical
+- Be specific and practical`;
+
+    const userPrompt = `Создай содержание урока на тему: "${topic}"${description ? `\n\nДополнительное описание: ${description}` : ''}
+
+Верни только HTML-код содержания, без обёртки <html>, <body> и т.д.`;
+
+    const messages: AIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ];
+
+    const result = await this.callAI(messages, 0.7);
+
+    const htmlMatch = result.match(/<h[2-6][\s\S]*$/i);
+    if (htmlMatch) return htmlMatch[0];
+
+    return result.includes('<') ? result : `<h2>${topic}</h2><p>${result}</p>`;
   }
 }
 
