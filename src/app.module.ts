@@ -15,6 +15,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { AdminModule } from './admin/admin.module';
 import { UploadsModule } from './uploads/uploads.module';
 import { AssignmentsModule } from './assignments/assignments.module';
+import { GroupsModule } from './groups/groups.module';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { AssignmentsModule } from './assignments/assignments.module';
     AdminModule,
     UploadsModule,
     AssignmentsModule,
+    GroupsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

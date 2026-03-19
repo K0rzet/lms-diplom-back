@@ -34,6 +34,18 @@ enum TestStatus {
   COMPLETED
 }
 
+enum EnrollmentType {
+  OPEN
+  BY_REQUEST
+  CLOSED
+}
+
+enum EnrollmentRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 enum AssignmentResponseType {
   TEXT_WITH_FILE
   FILE_ONLY
@@ -66,23 +78,33 @@ model User {
   notifications Notification[]
   lessonProgress LessonProgress[]
   assignmentSubmissions AssignmentSubmission[]
+  coAuthoredCourses CourseCoAuthor[]
+  enrollmentRequests EnrollmentRequest[]
+  reviewedRequests EnrollmentRequest[] @relation("ReviewedRequests")
+  usedInvitations CourseInvitation[]
+  createdGroups Group[] @relation("CreatedGroups")
+  groupMemberships GroupMember[]
 
   @@map("users")
 }
 
 model Course {
-  id          String       @id @default(cuid())
-  title       String
-  description String?
-  status      CourseStatus @default(DRAFT)
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id             String         @id @default(cuid())
+  title          String
+  description    String?
+  status         CourseStatus   @default(DRAFT)
+  enrollmentType EnrollmentType @default(OPEN)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
 
   // Relations
-  creatorId String
-  creator   User   @relation("CourseCreator", fields: [creatorId], references: [id], onDelete: Cascade)
-  modules   Module[]
-  enrollments Enrollment[]
+  creatorId          String
+  creator            User                @relation("CourseCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+  modules            Module[]
+  enrollments        Enrollment[]
+  coAuthors          CourseCoAuthor[]
+  enrollmentRequests EnrollmentRequest[]
+  invitations        CourseInvitation[]
 
   @@map("courses")
 }
@@ -324,6 +346,86 @@ model AnswerFile {
   answer   Answer @relation(fields: [answerId], references: [id], onDelete: Cascade)
 
   @@map("answer_files")
+}
+
+// Соавторы курса
+model CourseCoAuthor {
+  id                   String   @id @default(cuid())
+  canManageModules     Boolean  @default(false)
+  canManageLessons     Boolean  @default(false)
+  canManageTests       Boolean  @default(false)
+  canManageAssignments Boolean  @default(false)
+  canEnrollStudents    Boolean  @default(false)
+  fullAccess           Boolean  @default(false)
+  createdAt            DateTime @default(now())
+
+  courseId String
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, userId])
+  @@map("course_co_authors")
+}
+
+// Запросы на запись на курс
+model EnrollmentRequest {
+  id           String                  @id @default(cuid())
+  status       EnrollmentRequestStatus @default(PENDING)
+  createdAt    DateTime                @default(now())
+  reviewedAt   DateTime?
+  reviewedById String?
+
+  courseId String
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy User? @relation("ReviewedRequests", fields: [reviewedById], references: [id])
+
+  @@unique([userId, courseId])
+  @@map("enrollment_requests")
+}
+
+// Приглашения на курс
+model CourseInvitation {
+  id        String   @id @default(cuid())
+  token     String   @unique @default(cuid())
+  isUsed    Boolean  @default(false)
+  usedById  String?
+  createdAt DateTime @default(now())
+
+  courseId String
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  usedBy  User?  @relation(fields: [usedById], references: [id])
+
+  @@map("course_invitations")
+}
+
+// Группы студентов
+model Group {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+
+  creatorId String
+  creator   User          @relation("CreatedGroups", fields: [creatorId], references: [id])
+  members   GroupMember[]
+
+  @@map("groups")
+}
+
+model GroupMember {
+  id      String   @id @default(cuid())
+  addedAt DateTime @default(now())
+
+  groupId String
+  group   Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, userId])
+  @@map("group_members")
 }
 
 // Прогресс прохождения уроков

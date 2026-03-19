@@ -1,4 +1,5 @@
-import { IsString, IsOptional } from 'class-validator';
+import { IsString, IsOptional, IsEnum } from 'class-validator';
+import { EnrollmentType } from '@prisma/client';
 
 export class CreateCourseDto {
   @IsString()
@@ -7,4 +8,8 @@ export class CreateCourseDto {
   @IsString()
   @IsOptional()
   description?: string;
+
+  @IsEnum(EnrollmentType)
+  @IsOptional()
+  enrollmentType?: EnrollmentType;
 }
