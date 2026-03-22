@@ -56,6 +56,7 @@ export class CoursesService {
         title: createCourseDto.title,
         description: createCourseDto.description,
         enrollmentType: createCourseDto.enrollmentType || EnrollmentType.OPEN,
+        isEmbeddable: createCourseDto.isEmbeddable ?? false,
         status: CourseStatus.DRAFT,
         creatorId,
       },
@@ -204,6 +205,7 @@ export class CoursesService {
         canManageTests: coAuthorRecord.canManageTests,
         canManageAssignments: coAuthorRecord.canManageAssignments,
         canEnrollStudents: coAuthorRecord.canEnrollStudents,
+        canIntegrate: coAuthorRecord.canIntegrate,
         fullAccess: coAuthorRecord.fullAccess,
       } : null,
       enrollmentRequestStatus,
@@ -440,6 +442,7 @@ export class CoursesService {
         canManageTests: dto.canManageTests ?? false,
         canManageAssignments: dto.canManageAssignments ?? false,
         canEnrollStudents: dto.canEnrollStudents ?? false,
+        canIntegrate: dto.canIntegrate ?? false,
         fullAccess: dto.fullAccess ?? false,
       },
       include: {

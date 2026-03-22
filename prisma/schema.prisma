@@ -84,6 +84,8 @@ model User {
   usedInvitations CourseInvitation[]
   createdGroups Group[] @relation("CreatedGroups")
   groupMemberships GroupMember[]
+  allowedDomains AllowedDomain[]
+  integrationKeys IntegrationKey[]
 
   @@map("users")
 }
@@ -94,6 +96,7 @@ model Course {
   description    String?
   status         CourseStatus   @default(DRAFT)
   enrollmentType EnrollmentType @default(OPEN)
+  isEmbeddable   Boolean        @default(false)
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -356,6 +359,7 @@ model CourseCoAuthor {
   canManageTests       Boolean  @default(false)
   canManageAssignments Boolean  @default(false)
   canEnrollStudents    Boolean  @default(false)
+  canIntegrate         Boolean  @default(false)
   fullAccess           Boolean  @default(false)
   createdAt            DateTime @default(now())
 
@@ -426,6 +430,55 @@ model GroupMember {
 
   @@unique([groupId, userId])
   @@map("group_members")
+}
+
+// Ключи интеграции для внешних систем
+model IntegrationKey {
+  id            String   @id @default(cuid())
+  name          String
+  apiKey        String   @unique
+  secretHash    String
+  isActive      Boolean  @default(true)
+  allowAnonymous Boolean @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  userId   String
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions EmbedSession[]
+
+  @@map("integration_keys")
+}
+
+// Сессии встраивания (для внешних пользователей)
+model EmbedSession {
+  id              String   @id @default(cuid())
+  externalUserId  String?
+  displayName     String?
+  isAnonymous     Boolean  @default(true)
+  lastAccessedAt  DateTime @default(now())
+  createdAt       DateTime @default(now())
+
+  integrationKeyId String
+  integrationKey   IntegrationKey @relation(fields: [integrationKeyId], references: [id], onDelete: Cascade)
+
+  @@unique([integrationKeyId, externalUserId])
+  @@map("embed_sessions")
+}
+
+// Разрешённые домены для iframe-встраивания
+model AllowedDomain {
+  id        String   @id @default(cuid())
+  domain    String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  userId String
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, domain])
+  @@map("allowed_domains")
 }
 
 // Прогресс прохождения уроков

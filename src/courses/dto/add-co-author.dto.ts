@@ -26,6 +26,10 @@ export class AddCoAuthorDto {
 
   @IsBoolean()
   @IsOptional()
+  canIntegrate?: boolean;
+
+  @IsBoolean()
+  @IsOptional()
   fullAccess?: boolean;
 }
 
@@ -49,6 +53,10 @@ export class UpdateCoAuthorDto {
   @IsBoolean()
   @IsOptional()
   canEnrollStudents?: boolean;
+
+  @IsBoolean()
+  @IsOptional()
+  canIntegrate?: boolean;
 
   @IsBoolean()
   @IsOptional()

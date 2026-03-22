@@ -2,20 +2,54 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { EmbedService } from './embed/embed.service';
 import { join } from 'path';
+
+const TRUSTED_ORIGINS = [
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'http://localhost:4173',
+];
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
-  app.useGlobalPipes(new ValidationPipe({
-    whitelist: true,
-    forbidNonWhitelisted: true,
-    transform: true,
-  }));
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
+
+  const embedService = app.get(EmbedService);
 
   app.enableCors({
-    origin: ['http://localhost:5173', 'http://localhost:3000'],
+    origin: async (origin: string | undefined, callback) => {
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      if (TRUSTED_ORIGINS.includes(origin)) {
+        return callback(null, true);
+      }
+
+      try {
+        const allowed = await embedService.isOriginAllowed(origin);
+        if (allowed) {
+          return callback(null, true);
+        }
+      } catch {
+        // DB error — deny by default
+      }
+
+      callback(null, false);
+    },
     credentials: true,
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['X-Total-Count'],
+    maxAge: 600,
   });
 
   app.useStaticAssets(join(__dirname, '..', 'uploads'), {
