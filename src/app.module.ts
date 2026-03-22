@@ -16,6 +16,7 @@ import { AdminModule } from './admin/admin.module';
 import { UploadsModule } from './uploads/uploads.module';
 import { AssignmentsModule } from './assignments/assignments.module';
 import { GroupsModule } from './groups/groups.module';
+import { SearchModule } from './search/search.module';
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { GroupsModule } from './groups/groups.module';
     UploadsModule,
     AssignmentsModule,
     GroupsModule,
+    SearchModule,
   ],
   controllers: [AppController],
   providers: [AppService],
