@@ -1,4 +1,5 @@
-import { IsString, IsOptional, IsInt, Min } from 'class-validator';
+import { IsString, IsOptional, IsInt, Min, IsEnum, IsBoolean } from 'class-validator';
+import { TestType, TestAccess } from '@prisma/client';
 
 export class UpdateTestDto {
   @IsString()
@@ -13,4 +14,16 @@ export class UpdateTestDto {
   @Min(1)
   @IsOptional()
   maxAttempts?: number | null;
+
+  @IsEnum(TestType)
+  @IsOptional()
+  type?: TestType;
+
+  @IsEnum(TestAccess)
+  @IsOptional()
+  access?: TestAccess;
+
+  @IsBoolean()
+  @IsOptional()
+  isEmbeddable?: boolean;
 }

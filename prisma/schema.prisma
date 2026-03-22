@@ -34,6 +34,17 @@ enum TestStatus {
   COMPLETED
 }
 
+enum TestType {
+  TEST
+  SURVEY
+}
+
+enum TestAccess {
+  ENROLLED
+  AUTH_LINK
+  PUBLIC
+}
+
 enum EnrollmentType {
   OPEN
   BY_REQUEST
@@ -86,6 +97,7 @@ model User {
   groupMemberships GroupMember[]
   allowedDomains AllowedDomain[]
   integrationKeys IntegrationKey[]
+  createdTests Test[] @relation("TestCreator")
 
   @@map("users")
 }
@@ -164,17 +176,22 @@ model LessonAttachment {
 }
 
 model Test {
-  id          String     @id @default(cuid())
-  title       String
-  description String?
-  status      TestStatus @default(DRAFT)
-  maxAttempts Int?
-  createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
+  id           String     @id @default(cuid())
+  title        String
+  description  String?
+  status       TestStatus @default(DRAFT)
+  type         TestType   @default(TEST)
+  access       TestAccess @default(ENROLLED)
+  isEmbeddable Boolean    @default(false)
+  maxAttempts  Int?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
 
   // Relations
-  lessonId String
-  lesson   Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  creatorId String
+  creator   User   @relation("TestCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+  lessonId  String?
+  lesson    Lesson? @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   questions Question[]
   attempts  TestAttempt[]
 
@@ -185,9 +202,11 @@ model Question {
   id       String       @id @default(cuid())
   text     String
   type     QuestionType
-  options  String[]     // For multiple choice questions
-  correctAnswer String  // JSON string for different question types
-  explanation String?   // AI-generated explanation
+  options  String[]
+  correctAnswer String?
+  explanation String?
+  showStats Boolean @default(false)
+  order     Int     @default(0)
   createdAt DateTime    @default(now())
   updatedAt DateTime    @updatedAt
 

@@ -14,6 +14,23 @@ export interface GeneratedQuestion {
   explanation: string;
 }
 
+export interface CourseStructureLesson {
+  title: string;
+  testTopic: string;
+}
+
+export interface CourseStructureModule {
+  title: string;
+  description: string;
+  lessons: CourseStructureLesson[];
+  assignmentTopic: string;
+}
+
+export interface CourseStructureSuggestion {
+  label: string;
+  modules: CourseStructureModule[];
+}
+
 interface TextAnswerEvaluation {
   isCorrect: boolean;
   score: number;
@@ -168,6 +185,63 @@ ${lessonContent}
     }
   }
 
+  async generateQuestionsByPrompt(
+    topic: string,
+    count: number = 5,
+    isSurvey: boolean = false,
+  ): Promise<GeneratedQuestion[]> {
+    const questionTypes = isSurvey
+      ? ['MULTIPLE_CHOICE', 'TRUE_FALSE']
+      : ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT'];
+
+    const surveyNote = isSurvey
+      ? `\nIMPORTANT: This is a SURVEY, not a test. There are NO correct or incorrect answers. The "correctAnswer" field should be empty string. Questions should ask for opinions, preferences, or experiences.`
+      : '';
+
+    const systemPrompt = `You are a test question generator for an educational platform. ALL text content MUST be in Russian language.
+Create ${count} questions on the topic provided by the user.${surveyNote}
+
+Requirements:
+1. Questions must be well-formed and relevant to the topic
+2. Medium difficulty
+3. Each question must have an explanation
+4. Question types: ${questionTypes.join(', ')}
+5. ALL text values MUST be in Russian
+
+Response format — JSON array:
+[
+  {
+    "text": "Текст вопроса",
+    "type": "MULTIPLE_CHOICE" | "TRUE_FALSE" | "TEXT",
+    "options": ["Вариант А", "Вариант Б", "Вариант В", "Вариант Г"],
+    "correctAnswer": "${isSurvey ? '' : 'Правильный ответ'}",
+    "explanation": "Объяснение"
+  }
+]
+
+IMPORTANT: Return ONLY valid JSON array. All values in Russian.`;
+
+    const userPrompt = `Тема: "${topic}"\n\nСоздай ${count} ${isSurvey ? 'вопросов для опроса (без правильных ответов)' : 'тестовых вопросов'}.`;
+
+    const messages: AIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ];
+
+    const response = await this.callAI(messages, 0.5);
+
+    try {
+      const jsonMatch = response.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]) as GeneratedQuestion[];
+      }
+      return this.generateFallbackQuestions(topic, count);
+    } catch (error) {
+      this.logger.error('Ошибка парсинга вопросов от AI:', error);
+      return this.generateFallbackQuestions(topic, count);
+    }
+  }
+
   private generateFallbackQuestions(lessonTitle: string, count: number): GeneratedQuestion[] {
     const questions: GeneratedQuestion[] = [];
     
@@ -306,6 +380,240 @@ ${testResults.map((r, i) => `${i + 1}. ${r.isCorrect ? '✓' : '✗'} ${r.questi
     ];
 
     return this.callAI(messages, 0.7);
+  }
+
+  async suggestCourseTitles(
+    currentTitle: string,
+    topic?: string,
+  ): Promise<string[]> {
+    const systemPrompt = `You are a course title expert for an educational platform.
+You MUST respond ONLY with a valid JSON array of strings. No extra text.
+ALL titles MUST be in Russian language (Русский). Never use English.
+Generate 5 unique, engaging, professional course titles.
+Each title should be concise (3-10 words), catchy, and clearly communicate the course subject.
+Vary styles: some formal/academic, some modern/catchy, some descriptive.`;
+
+    const userPrompt = currentTitle.trim()
+      ? `Улучши или предложи альтернативы для названия курса: "${currentTitle}"${topic ? `\nТема: ${topic}` : ''}\n\nВерни JSON массив из 5 строк.`
+      : `Предложи 5 названий для курса на тему: "${topic || 'общая тема'}".\n\nВерни JSON массив из 5 строк.`;
+
+    const messages: AIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ];
+
+    const response = await this.callAI(messages, 0.8);
+
+    try {
+      const jsonMatch = response.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) {
+          return parsed.slice(0, 5);
+        }
+      }
+    } catch (error) {
+      this.logger.error('Ошибка парсинга заголовков от AI:', error);
+    }
+
+    return this.fallbackTitles(currentTitle || topic || '');
+  }
+
+  private fallbackTitles(base: string): string[] {
+    const clean = base.trim() || 'Новый курс';
+    return [
+      `${clean}: полное руководство`,
+      `Основы ${clean.toLowerCase()}`,
+      `${clean} от А до Я`,
+      `Практический курс: ${clean}`,
+      `${clean} для профессионалов`,
+    ];
+  }
+
+  async suggestCourseDescriptions(
+    title: string,
+    currentDescription?: string,
+  ): Promise<string[]> {
+    const systemPrompt = `You are an expert at writing course descriptions for an educational platform.
+You MUST respond ONLY with a valid JSON array of exactly 2 strings. No extra text.
+ALL descriptions MUST be in Russian language (Русский). Never use English.
+Each description should be 2-4 sentences (50-120 words), engaging, and include:
+- What the student will learn
+- Who the course is for
+- Key benefits
+Make the two descriptions differ in style: one more formal/academic, one more engaging/modern.`;
+
+    const userPrompt = currentDescription?.trim()
+      ? `Улучши описание курса "${title}". Текущее описание: "${currentDescription}"\n\nВерни JSON массив из 2 строк с улучшенными вариантами.`
+      : `Напиши 2 варианта описания для курса "${title}".\n\nВерни JSON массив из 2 строк.`;
+
+    const messages: AIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ];
+
+    const response = await this.callAI(messages, 0.8);
+
+    try {
+      const jsonMatch = response.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) {
+          return parsed.slice(0, 2);
+        }
+      }
+    } catch (error) {
+      this.logger.error('Ошибка парсинга описаний от AI:', error);
+    }
+
+    return this.fallbackDescriptions(title);
+  }
+
+  private fallbackDescriptions(title: string): string[] {
+    return [
+      `Этот курс предоставляет полное и структурированное изучение темы "${title}". Вы освоите ключевые концепции, получите практические навыки и сможете применять полученные знания в реальных проектах. Курс подходит как для начинающих, так и для тех, кто хочет углубить свои знания.`,
+      `Погрузитесь в мир "${title}" вместе с нашим интерактивным курсом! Пошаговые уроки, практические задания и тесты помогут вам быстро освоить материал. Идеально подходит для тех, кто хочет начать карьеру в данной области или расширить свои компетенции.`,
+    ];
+  }
+
+  async suggestCourseStructure(
+    title: string,
+    description?: string,
+  ): Promise<CourseStructureSuggestion[]> {
+    const systemPrompt = `You are an expert instructional designer creating course structures for an educational platform.
+You MUST respond ONLY with a valid JSON array of exactly 2 objects. No extra text.
+ALL text MUST be in Russian language (Русский). Never use English.
+
+Each structure object has this format:
+{
+  "label": "Краткое название варианта (2-4 слова)",
+  "modules": [
+    {
+      "title": "Название модуля",
+      "description": "Краткое описание модуля (1 предложение)",
+      "lessons": [
+        {
+          "title": "Название урока",
+          "testTopic": "Тема теста для этого урока (краткая)"
+        }
+      ],
+      "assignmentTopic": "Тема задания для модуля (краткая)"
+    }
+  ]
+}
+
+Requirements:
+- Generate 2 DIFFERENT structure variants for the same course
+- First variant: more concise (3-4 modules, 2-3 lessons each)
+- Second variant: more detailed (4-6 modules, 3-4 lessons each)
+- Each module should have 1 assignment topic
+- Each lesson should have 1 test topic
+- Make the structure logical and progressive (from basics to advanced)`;
+
+    const userPrompt = `Создай 2 варианта структуры курса "${title}"${description ? `\nОписание: ${description}` : ''}
+
+Верни JSON массив из 2 объектов.`;
+
+    const messages: AIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ];
+
+    const response = await this.callAI(messages, 0.7);
+
+    try {
+      const jsonMatch = response.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed) && parsed.length >= 1) {
+          return parsed.slice(0, 2) as CourseStructureSuggestion[];
+        }
+      }
+    } catch (error) {
+      this.logger.error('Ошибка парсинга структуры от AI:', error);
+    }
+
+    return this.fallbackStructure(title);
+  }
+
+  private fallbackStructure(title: string): CourseStructureSuggestion[] {
+    return [
+      {
+        label: 'Базовый курс',
+        modules: [
+          {
+            title: `Введение в ${title}`,
+            description: 'Основные понятия и обзор курса',
+            lessons: [
+              { title: 'Обзор курса и цели обучения', testTopic: 'Основы и терминология' },
+              { title: 'Ключевые концепции', testTopic: 'Понимание ключевых концепций' },
+            ],
+            assignmentTopic: 'Практическое задание по основам',
+          },
+          {
+            title: 'Основной материал',
+            description: 'Углублённое изучение темы',
+            lessons: [
+              { title: 'Теоретические основы', testTopic: 'Теория' },
+              { title: 'Практическое применение', testTopic: 'Практика' },
+              { title: 'Продвинутые техники', testTopic: 'Продвинутые темы' },
+            ],
+            assignmentTopic: 'Комплексное практическое задание',
+          },
+          {
+            title: 'Итоги и закрепление',
+            description: 'Обобщение и финальная проверка',
+            lessons: [
+              { title: 'Обобщение материала', testTopic: 'Итоговая проверка знаний' },
+            ],
+            assignmentTopic: 'Итоговый проект',
+          },
+        ],
+      },
+      {
+        label: 'Расширенный курс',
+        modules: [
+          {
+            title: `Знакомство с ${title}`,
+            description: 'Вводный модуль',
+            lessons: [
+              { title: 'Что такое ' + title, testTopic: 'Базовая терминология' },
+              { title: 'История и развитие', testTopic: 'История предмета' },
+              { title: 'Обзор инструментов', testTopic: 'Инструменты и ресурсы' },
+            ],
+            assignmentTopic: 'Обзорное эссе',
+          },
+          {
+            title: 'Фундаментальные знания',
+            description: 'Базовые навыки и концепции',
+            lessons: [
+              { title: 'Основные принципы', testTopic: 'Принципы' },
+              { title: 'Методология', testTopic: 'Методы работы' },
+              { title: 'Лучшие практики', testTopic: 'Практики и стандарты' },
+            ],
+            assignmentTopic: 'Практическое задание по основам',
+          },
+          {
+            title: 'Продвинутый уровень',
+            description: 'Углублённое изучение',
+            lessons: [
+              { title: 'Сложные концепции', testTopic: 'Продвинутая теория' },
+              { title: 'Кейсы и примеры', testTopic: 'Анализ кейсов' },
+            ],
+            assignmentTopic: 'Аналитический проект',
+          },
+          {
+            title: 'Финальный проект',
+            description: 'Итоговая работа',
+            lessons: [
+              { title: 'Подготовка проекта', testTopic: 'Планирование' },
+              { title: 'Защита и рефлексия', testTopic: 'Итоговый тест' },
+            ],
+            assignmentTopic: 'Финальный проект',
+          },
+        ],
+      },
+    ];
   }
 
   async generateLessonContent(topic: string, description?: string): Promise<string> {

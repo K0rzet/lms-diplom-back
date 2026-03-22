@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsEnum, IsArray } from 'class-validator';
+import { IsString, IsOptional, IsEnum, IsArray, IsBoolean, IsInt } from 'class-validator';
 import { QuestionType } from '@prisma/client';
 
 export class CreateQuestionDto {
@@ -13,9 +13,18 @@ export class CreateQuestionDto {
   options?: string[];
 
   @IsString()
-  correctAnswer: string; // JSON string
+  @IsOptional()
+  correctAnswer?: string;
 
   @IsString()
   @IsOptional()
   explanation?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  showStats?: boolean;
+
+  @IsInt()
+  @IsOptional()
+  order?: number;
 }

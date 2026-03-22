@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Delete,
   Body,
   Patch,
   Param,
@@ -32,6 +33,18 @@ const answerFileStorage = diskStorage({
 export class TestsController {
   constructor(private readonly testsService: TestsService) {}
 
+  @Post()
+  @UseGuards(JwtAuthGuard)
+  createStandalone(@Body() dto: CreateTestDto, @Request() req) {
+    return this.testsService.createStandalone(dto, req.user.userId);
+  }
+
+  @Get('my')
+  @UseGuards(JwtAuthGuard)
+  getMyTests(@Request() req) {
+    return this.testsService.getMyTests(req.user.userId);
+  }
+
   @Post('lessons/:lessonId')
   @UseGuards(JwtAuthGuard)
   create(
@@ -40,6 +53,18 @@ export class TestsController {
     @Request() req,
   ) {
     return this.testsService.create(createTestDto, lessonId, req.user.userId);
+  }
+
+  @Get('attempts/:attemptId')
+  @UseGuards(JwtAuthGuard)
+  getAttemptById(@Param('attemptId') attemptId: string, @Request() req) {
+    return this.testsService.getAttemptById(attemptId, req.user.userId);
+  }
+
+  @Get('attempts/:attemptId/recommendations')
+  @UseGuards(JwtAuthGuard)
+  getRecommendations(@Param('attemptId') attemptId: string, @Request() req) {
+    return this.testsService.generateRecommendationsForAttempt(attemptId, req.user.userId);
   }
 
   @Get(':id')
@@ -53,6 +78,12 @@ export class TestsController {
     return this.testsService.updateTest(id, dto, req.user.userId);
   }
 
+  @Delete(':id')
+  @UseGuards(JwtAuthGuard)
+  deleteTest(@Param('id') id: string, @Request() req) {
+    return this.testsService.deleteTest(id, req.user.userId);
+  }
+
   @Patch(':id/publish')
   @UseGuards(JwtAuthGuard)
   publishTest(@Param('id') id: string, @Request() req) {
@@ -63,6 +94,17 @@ export class TestsController {
   @UseGuards(JwtAuthGuard)
   getMyAttempts(@Param('id') testId: string, @Request() req) {
     return this.testsService.getMyAttempts(testId, req.user.userId);
+  }
+
+  @Get(':id/statistics')
+  @UseGuards(JwtAuthGuard)
+  getStatistics(@Param('id') testId: string, @Request() req) {
+    return this.testsService.getTestStatistics(testId, req.user.userId);
+  }
+
+  @Get(':id/question-stats')
+  getQuestionStats(@Param('id') testId: string) {
+    return this.testsService.getQuestionStats(testId);
   }
 
   @Post(':testId/questions')
@@ -85,18 +127,6 @@ export class TestsController {
   @UseGuards(JwtAuthGuard)
   submitTest(@Param('id') testId: string, @Body() submitTestDto: SubmitTestDto, @Request() req) {
     return this.testsService.submitTest(testId, submitTestDto, req.user.userId);
-  }
-
-  @Get('attempts/:attemptId')
-  @UseGuards(JwtAuthGuard)
-  getAttemptById(@Param('attemptId') attemptId: string, @Request() req) {
-    return this.testsService.getAttemptById(attemptId, req.user.userId);
-  }
-
-  @Get('attempts/:attemptId/recommendations')
-  @UseGuards(JwtAuthGuard)
-  getRecommendations(@Param('attemptId') attemptId: string, @Request() req) {
-    return this.testsService.generateRecommendationsForAttempt(attemptId, req.user.userId);
   }
 
   @Get(':id/results')

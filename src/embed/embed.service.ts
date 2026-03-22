@@ -195,21 +195,35 @@ export class EmbedService {
       orderBy: { title: 'asc' },
     });
 
-    return courses.map((c) => ({
-      id: c.id,
-      title: c.title,
-      description: c.description,
-      creator: c.creator,
-      modules: c.modules.map((m) => ({
-        id: m.id,
-        title: m.title,
-        lessons: m.lessons.map((l) => ({
-          id: l.id,
-          title: l.title,
-          tests: (l as any).tests || [],
+    const standaloneTests = await this.prisma.test.findMany({
+      where: {
+        creatorId: userId,
+        lessonId: null,
+        status: TestStatus.PUBLISHED,
+        isEmbeddable: true,
+      },
+      select: { id: true, title: true, type: true, description: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return {
+      courses: courses.map((c) => ({
+        id: c.id,
+        title: c.title,
+        description: c.description,
+        creator: c.creator,
+        modules: c.modules.map((m) => ({
+          id: m.id,
+          title: m.title,
+          lessons: m.lessons.map((l) => ({
+            id: l.id,
+            title: l.title,
+            tests: (l as any).tests || [],
+          })),
         })),
       })),
-    }));
+      standaloneTests,
+    };
   }
 
   // ─── Embed Content (public via apiKey or direct) ───
@@ -223,21 +237,27 @@ export class EmbedService {
             module: { include: { course: { select: { id: true, title: true, isEmbeddable: true } } } },
           },
         },
-        questions: { orderBy: { createdAt: 'asc' } },
+        questions: { orderBy: { order: 'asc' } },
       },
     });
     if (!test) throw new NotFoundException('Тест не найден');
     if (test.status !== TestStatus.PUBLISHED) throw new ForbiddenException('Тест не опубликован');
-    if (!test.lesson.module.course.isEmbeddable) throw new ForbiddenException('Курс не доступен для интеграции');
+
+    if (test.lessonId && test.lesson) {
+      if (!test.lesson.module.course.isEmbeddable) throw new ForbiddenException('Курс не доступен для интеграции');
+    } else if (!test.lessonId && !test.isEmbeddable) {
+      throw new ForbiddenException('Тест не доступен для интеграции');
+    }
 
     return {
       id: test.id,
       title: test.title,
       description: test.description,
+      type: test.type,
       questions: test.questions.map((q) => ({
-        id: q.id, text: q.text, type: q.type, options: q.options,
+        id: q.id, text: q.text, type: q.type, options: q.options, showStats: q.showStats,
       })),
-      course: { id: test.lesson.module.course.id, title: test.lesson.module.course.title },
+      course: test.lesson ? { id: test.lesson.module.course.id, title: test.lesson.module.course.title } : null,
     };
   }
 
