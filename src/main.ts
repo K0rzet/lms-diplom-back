@@ -9,6 +9,8 @@ const TRUSTED_ORIGINS = [
   'http://localhost:5173',
   'http://localhost:3000',
   'http://localhost:4173',
+  'tauri://localhost',
+  'https://tauri.localhost',
 ];
 
 async function bootstrap() {
@@ -31,6 +33,10 @@ async function bootstrap() {
       }
 
       if (TRUSTED_ORIGINS.includes(origin)) {
+        return callback(null, true);
+      }
+
+      if (origin.includes('tauri') || origin.includes('10.0.2.2')) {
         return callback(null, true);
       }
 
@@ -57,6 +63,6 @@ async function bootstrap() {
     prefix: '/uploads',
   });
 
-  await app.listen(process.env.PORT ?? 3000);
+  await app.listen(process.env.PORT ?? 3000, '0.0.0.0');
 }
 bootstrap();
