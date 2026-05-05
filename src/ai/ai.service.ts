@@ -85,16 +85,16 @@ export class AIService {
     
     // Интеллектуальные ответы на основе контекста
     if (lastUserMessage.toLowerCase().includes('курс')) {
-      return 'Я AI-помощник EduMind Assistant. Могу помочь вам с вопросами по курсам! Расскажите подробнее, что вас интересует: содержание материалов, структура обучения или тестирование?';
+      return 'Я AI-помощник ФокусУма. Могу помочь вам с вопросами по курсам! Расскажите подробнее, что вас интересует: содержание материалов, структура обучения или тестирование?';
     }
     if (lastUserMessage.toLowerCase().includes('тест')) {
-      return 'Тестирование — важная часть обучения! Я могу помочь вам подготовиться к тестам, объяснить сложные темы или разобрать ошибки. Какой именно тест вас интересует?';
+      return 'Тестирование – важная часть обучения! Я могу помочь вам подготовиться к тестам, объяснить сложные темы или разобрать ошибки. Какой именно тест вас интересует?';
     }
     if (lastUserMessage.toLowerCase().includes('помощь') || lastUserMessage.toLowerCase().includes('помоги')) {
       return 'Конечно, я готов помочь! Я могу: 🎓 Объяснить учебный материал, 📝 Помочь с подготовкой к тестам, 💡 Ответить на вопросы по курсам. Что именно вас интересует?';
     }
     
-    return 'Спасибо за ваш вопрос! Я AI-помощник EduMind Assistant. Задайте мне вопрос по учебным материалам, и я постараюсь помочь вам разобраться в теме.';
+    return 'Спасибо за ваш вопрос! Я AI-помощник ФокусУма. Задайте мне вопрос по учебным материалам, и я постараюсь помочь вам разобраться в теме.';
   }
 
   /**
@@ -109,8 +109,8 @@ export class AIService {
       context?.lessonTitle ? `Текущий урок: ${context.lessonTitle}` : '',
     ].filter(Boolean).join('\n');
 
-    const systemPrompt = `You are an AI assistant for the EduMind Assistant educational platform.
-You MUST ALWAYS respond ONLY in Russian language (Русский). This is a hard requirement — never use English or any other language in your responses.
+    const systemPrompt = `You are an AI assistant for the ФокусУма educational platform.
+You MUST ALWAYS respond ONLY in Russian language (Русский). This is a hard requirement – never use English or any other language in your responses.
 Use Markdown formatting: **bold**, *italic*, headings (##, ###), lists (-, 1.), code blocks (\`\`\`language) and inline code (\`).
 Be friendly, supportive, give specific and useful answers. Structure long answers with headings and lists.
 ${contextLines}`;
@@ -145,7 +145,7 @@ Requirements:
 4. Question types: ${questionTypes.join(', ')}
 5. ALL text values MUST be written in Russian
 
-Response format — JSON array:
+Response format – JSON array:
 [
   {
     "text": "Текст вопроса на русском",
@@ -208,7 +208,7 @@ Requirements:
 4. Question types: ${questionTypes.join(', ')}
 5. ALL text values MUST be in Russian
 
-Response format — JSON array:
+Response format – JSON array:
 [
   {
     "text": "Текст вопроса",
@@ -288,11 +288,11 @@ IMPORTANT: Return ONLY valid JSON array. All values in Russian.`;
     const systemPrompt = `You are an expert at evaluating student answers. You MUST write all text values (feedback, suggestions) in Russian language ONLY.
 
 Evaluation criteria:
-1. Correctness — match with the reference answer
-2. Completeness — how fully the topic is covered
-3. Understanding — does the student demonstrate understanding
+1. Correctness – match with the reference answer
+2. Completeness – how fully the topic is covered
+3. Understanding – does the student demonstrate understanding
 
-Response format — JSON only:
+Response format – JSON only:
 {
   "isCorrect": true/false,
   "score": 0-100,

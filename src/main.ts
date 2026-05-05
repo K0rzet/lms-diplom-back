@@ -46,7 +46,7 @@ async function bootstrap() {
           return callback(null, true);
         }
       } catch {
-        // DB error — deny by default
+        // DB error - deny by default
       }
 
       callback(null, false);

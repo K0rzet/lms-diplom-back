@@ -166,7 +166,7 @@ export class SearchService {
           rank: parseFloat(c.rank) || 0.01,
         });
       }
-    } catch { /* FTS не сработал — fallback ниже */ }
+    } catch { /* FTS не сработал – fallback ниже */ }
 
     // ─── Lessons (по содержимому и названию) ───
     try {
