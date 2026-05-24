@@ -405,7 +405,8 @@ export class TestsService {
         'Содержимое урока пустое или слишком короткое для генерации вопросов. Сначала добавьте содержание урока.',
       );
     }
-    return this.aiService.generateTestQuestions(lesson.content, lesson.title, count);
+    const context = await this.aiService.buildAuthoringContext({ lessonId }, userId);
+    return this.aiService.generateTestQuestions(lesson.content, lesson.title, count, undefined, context?.text);
   }
 
   async getMyAttempts(testId: string, userId: string) {

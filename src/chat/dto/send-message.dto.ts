@@ -12,4 +12,12 @@ export class SendMessageDto {
   @IsString()
   @IsOptional()
   courseTitle?: string;
+
+  @IsString()
+  @IsOptional()
+  courseId?: string;
+
+  @IsString()
+  @IsOptional()
+  lessonId?: string;
 }

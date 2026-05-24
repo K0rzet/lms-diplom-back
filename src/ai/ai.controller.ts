@@ -1,6 +1,8 @@
-import { Controller, Post, Body, UseGuards } from '@nestjs/common';
+import { Controller, Post, Body, Request, UseGuards } from '@nestjs/common';
 import { AIService, CourseStructureSuggestion } from './ai.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
 
 @Controller('ai')
 export class AIController {
@@ -31,26 +33,34 @@ export class AIController {
   }
 
   @Post('suggest-structure')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('TEACHER', 'ADMIN')
   async suggestStructure(
-    @Body() body: { title: string; description?: string },
+    @Body() body: { title: string; description?: string; courseId?: string },
+    @Request() req,
   ): Promise<{ structures: CourseStructureSuggestion[] }> {
-    const structures = await this.aiService.suggestCourseStructure(
+    const structures = await this.aiService.suggestCourseStructureForUser(
       body.title || 'Новый курс',
       body.description,
+      req.user.userId,
+      body.courseId,
     );
     return { structures };
   }
 
   @Post('generate-questions')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('TEACHER', 'ADMIN')
   async generateQuestionsByPrompt(
-    @Body() body: { topic: string; count?: number; isSurvey?: boolean },
+    @Body() body: { topic: string; count?: number; isSurvey?: boolean; courseId?: string; lessonId?: string; testId?: string },
+    @Request() req,
   ) {
-    const questions = await this.aiService.generateQuestionsByPrompt(
+    const questions = await this.aiService.generateQuestionsByPromptForUser(
       body.topic,
       body.count || 5,
       body.isSurvey ?? false,
+      req.user.userId,
+      { courseId: body.courseId, lessonId: body.lessonId, testId: body.testId },
     );
     return { questions };
   }

@@ -15,7 +15,11 @@ export class ChatService {
     private aiService: AIService,
   ) {}
 
-  async sendMessage(sendMessageDto: SendMessageDto, userId: string, courseContext?: { courseTitle?: string; lessonTitle?: string }) {
+  async sendMessage(
+    sendMessageDto: SendMessageDto,
+    userId: string,
+    courseContext?: { courseTitle?: string; lessonTitle?: string; courseId?: string; lessonId?: string },
+  ) {
     // Save user message
     const userMessage = await this.prisma.chatMessage.create({
       data: {
@@ -38,12 +42,21 @@ export class ChatService {
       content: msg.message,
     }));
 
+    const authoringContext = (courseContext?.courseId || courseContext?.lessonId)
+      ? await this.aiService.buildAuthoringContext(
+        { courseId: courseContext.courseId, lessonId: courseContext.lessonId },
+        userId,
+        true,
+      )
+      : undefined;
+
     // Generate AI response with context
     const aiResponse = await this.aiService.generateChatResponse(
       sendMessageDto.message,
       {
-        courseTitle: courseContext?.courseTitle,
-        lessonTitle: courseContext?.lessonTitle,
+        courseTitle: authoringContext?.courseTitle || courseContext?.courseTitle,
+        lessonTitle: authoringContext?.lessonTitle || courseContext?.lessonTitle,
+        authoringContext: authoringContext?.text,
         previousMessages: aiMessages,
       }
     );

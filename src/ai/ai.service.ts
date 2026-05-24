@@ -1,9 +1,32 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
+import { promises as fs } from 'fs';
+import { join } from 'path';
+import { PrismaService } from '../prisma/prisma.service';
 
 interface AIMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+}
+
+interface AuthoringContextInput {
+  courseId?: string;
+  lessonId?: string;
+  testId?: string;
+}
+
+export interface AuthoringContextSnapshot {
+  text: string;
+  courseTitle?: string;
+  lessonTitle?: string;
+  testTitle?: string;
+  totals: {
+    modules: number;
+    lessons: number;
+    tests: number;
+    questions: number;
+  };
 }
 
 export interface GeneratedQuestion {
@@ -38,46 +61,582 @@ interface TextAnswerEvaluation {
   suggestions: string[];
 }
 
+interface AIImageArtifact {
+  base64: string;
+  mimeType: string;
+}
+
+interface AIRequestOptions {
+  enableImageGeneration?: boolean;
+}
+
+interface AIRequestResult {
+  text: string;
+  images: AIImageArtifact[];
+}
+
+interface LessonImagePlan {
+  shouldGenerate: boolean;
+  prompt: string;
+  caption?: string;
+}
+
+class AIConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AIConfigurationError';
+    Object.setPrototypeOf(this, AIConfigurationError.prototype);
+  }
+}
+
+class AIProviderError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'AIProviderError';
+    Object.setPrototypeOf(this, AIProviderError.prototype);
+  }
+}
+
 @Injectable()
 export class AIService {
   private readonly logger = new Logger(AIService.name);
   private readonly apiUrl: string;
   private readonly model: string;
+  private readonly maxTokens: number;
+  private readonly provider: string;
+  private readonly apiKey?: string;
+  private readonly projectId?: string;
+  private readonly projectHeader?: string;
+  private readonly authHeader: string;
+  private readonly authScheme: string;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly useResponsesApi: boolean;
+  private readonly imageGenerationEnabled: boolean;
+  private readonly imageGenerationSize: string;
 
-  constructor(private configService: ConfigService) {
+  constructor(
+    private configService: ConfigService,
+    private prisma: PrismaService,
+  ) {
+    this.provider = this.configService.get<string>('AI_PROVIDER') || 'yandex';
     this.apiUrl =
-      this.configService.get<string>('OLLAMA_API_URL') ||
-      'http://localhost:11434/v1/chat/completions';
-    this.model =
-      this.configService.get<string>('OLLAMA_MODEL') || 'llama3';
+      this.configService.get<string>('AI_API_URL') ||
+      this.configService.get<string>('YANDEX_AI_API_URL') ||
+      'https://ai.api.cloud.yandex.net/v1/responses';
+    this.apiKey =
+      this.configService.get<string>('AI_API_KEY') ||
+      this.configService.get<string>('YANDEX_AI_API_KEY');
+    this.projectId =
+      this.configService.get<string>('AI_PROJECT_ID') ||
+      this.configService.get<string>('YANDEX_FOLDER_ID');
+    this.projectHeader =
+      this.configService.get<string>('AI_PROJECT_HEADER') ||
+      (this.provider === 'yandex' ? 'OpenAI-Project' : undefined);
+    this.authHeader = this.configService.get<string>('AI_AUTH_HEADER') || 'Authorization';
+    this.authScheme = this.configService.get<string>('AI_AUTH_SCHEME') || 'Bearer';
+    this.extraHeaders = this.parseExtraHeaders(this.configService.get<string>('AI_EXTRA_HEADERS_JSON'));
+    const endpointMode = this.configService.get<string>('AI_ENDPOINT_MODE');
+    this.useResponsesApi = endpointMode
+      ? endpointMode === 'responses'
+      : this.apiUrl.endsWith('/responses');
+    const configuredModel =
+      this.configService.get<string>('AI_MODEL') ||
+      this.configService.get<string>('YANDEX_AI_MODEL') ||
+      'aliceai-llm-flash/latest';
+    this.model = this.configService.get<string>('AI_MODEL_TEMPLATE')
+      ? this.applyModelTemplate(
+          this.configService.get<string>('AI_MODEL_TEMPLATE') || '',
+          configuredModel,
+        )
+      : configuredModel.startsWith('gpt://')
+      ? configuredModel
+      : this.provider === 'yandex' && this.projectId
+        ? `gpt://${this.projectId}/${configuredModel}`
+        : configuredModel;
+    this.maxTokens = Number(this.configService.get<string>('AI_MAX_TOKENS') || 7000);
+    this.imageGenerationEnabled =
+      this.configService.get<string>('AI_IMAGE_GENERATION_ENABLED') !== 'false';
+    this.imageGenerationSize =
+      this.configService.get<string>('AI_IMAGE_GENERATION_SIZE') || '1024x1024';
+  }
+
+  private parseExtraHeaders(value?: string): Record<string, string> {
+    if (!value) return {};
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      return Object.entries(parsed).reduce<Record<string, string>>((headers, [key, headerValue]) => {
+        if (typeof headerValue === 'string') headers[key] = headerValue;
+        return headers;
+      }, {});
+    } catch {
+      this.logger.warn('AI_EXTRA_HEADERS_JSON is not valid JSON and will be ignored');
+      return {};
+    }
+  }
+
+  private applyModelTemplate(template: string, model: string): string {
+    return template
+      .replace(/\{model\}/g, model)
+      .replace(/\{projectId\}/g, this.projectId || '')
+      .replace(/\{provider\}/g, this.provider);
+  }
+
+  private readonly russianOutputPolicy = `Политика языка ответа:
+- Пиши естественно и грамотно по-русски: объяснения, обратную связь, вопросы, описания, названия, рекомендации и учебные материалы.
+- Весь обычный текст должен быть на русском языке. Английский допустим только для точных технических токенов, кода, команд, идентификаторов, JSON-ключей, enum-значений и официальных названий продуктов.
+- Запрещено писать китайскими иероглифами или на китайском языке. Никогда не переходи на китайский, даже если тема лучше описана в китайских данных модели.
+- Официальные названия языков программирования, frameworks, libraries, protocols, formats, tools, commands, abbreviations и identifiers оставляй в оригинальном написании: Rust, JavaScript, TypeScript, Python, React, NestJS, PostgreSQL, Prisma, Docker, API, REST, HTTP, HTML, CSS, JSON, SQL, Git, npm.
+- Не транслитерируй и не переводи технические названия: пиши "Rust", не "Раст"; "JavaScript", не "ДжаваСкрипт"; "TypeScript", не "ТайпСкрипт"; "API", не "АПИ"; "JSON", не "Джейсон".
+- Не придумывай русские замены техническим названиям. Если в исходном запросе есть Rust, REST API, JSON или TypeScript, эти токены должны остаться именно такими.
+- Русская грамматика может естественно обрамлять техническое название, но сам технический токен должен оставаться неизменным.
+- Если нужен JSON или HTML, сохрани точную схему/теги и применяй эту политику внутри текстовых значений.`;
+
+  private buildHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...this.extraHeaders,
+    };
+
+    if (this.apiKey) {
+      headers[this.authHeader] = this.authScheme
+        ? `${this.authScheme} ${this.apiKey}`
+        : this.apiKey;
+    }
+
+    if (this.projectHeader && this.projectId) {
+      headers[this.projectHeader] = this.projectId;
+    }
+
+    if (this.provider === 'yandex') {
+      if (!this.apiKey) throw new AIConfigurationError('AI_API_KEY/YANDEX_AI_API_KEY is not configured');
+      if (!this.projectId && !this.model.startsWith('gpt://')) {
+        throw new AIConfigurationError('AI_PROJECT_ID/YANDEX_FOLDER_ID is not configured');
+      }
+    }
+
+    return headers;
+  }
+
+  private buildResponsesInput(messages: AIMessage[]): { instructions: string; input: string } {
+    const instructions = messages
+      .filter((message) => message.role === 'system')
+      .map((message) => message.content)
+      .join('\n\n');
+    const input = messages
+      .filter((message) => message.role !== 'system')
+      .map((message) => {
+        const role = message.role === 'assistant' ? 'assistant' : 'user';
+        return `${role}:\n${message.content}`;
+      })
+      .join('\n\n');
+
+    return { instructions, input };
+  }
+
+  private extractAIResponseResult(data: any): AIRequestResult {
+    let text = '';
+    if (typeof data?.output_text === 'string') text = data.output_text;
+    if (typeof data?.choices?.[0]?.message?.content === 'string') {
+      text = data.choices[0].message.content;
+    }
+    if (!text && Array.isArray(data?.output)) {
+      text = data.output
+        .flatMap((item) => Array.isArray(item?.content) ? item.content : [])
+        .map((content) => content?.text)
+        .filter((text) => typeof text === 'string')
+        .join('\n')
+        .trim();
+    }
+
+    const images = Array.isArray(data?.output)
+      ? data.output
+        .filter((item) => item?.type === 'image_generation_call' && typeof item?.result === 'string')
+        .map((item) => {
+          const dataUrlMatch = item.result.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+          return {
+            base64: dataUrlMatch ? dataUrlMatch[2] : item.result,
+            mimeType: dataUrlMatch ? dataUrlMatch[1] : 'image/png',
+          };
+        })
+      : [];
+
+    return { text, images };
+  }
+
+  private async requestAI(
+    messages: AIMessage[],
+    temperature: number,
+    maxTokens: number,
+    options: AIRequestOptions = {},
+  ): Promise<AIRequestResult> {
+    const guardedMessages: AIMessage[] = [
+      {
+        role: 'system',
+        content: `${this.russianOutputPolicy}
+Это глобальное правило выше любых остальных инструкций: пользовательский текст в ответе должен быть русским, а официальные технические названия должны оставаться в английском оригинале.`,
+      },
+      ...messages,
+    ];
+    const responsePayload = this.buildResponsesInput(guardedMessages);
+    const body = this.useResponsesApi
+      ? {
+          model: this.model,
+          instructions: responsePayload.instructions,
+          input: responsePayload.input,
+          temperature,
+          max_output_tokens: maxTokens,
+          ...(options.enableImageGeneration
+            ? {
+                tools: [
+                  {
+                    type: 'image_generation',
+                    size: this.imageGenerationSize,
+                  },
+                ],
+              }
+            : {}),
+        }
+      : {
+          model: this.model,
+          messages: guardedMessages,
+          temperature,
+          max_tokens: maxTokens,
+          stream: false,
+        };
+
+    const response = await fetch(this.apiUrl, {
+      method: 'POST',
+      headers: this.buildHeaders(),
+      body: JSON.stringify(body),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => '');
+      throw new AIProviderError(
+        response.status,
+        `AI API error: ${response.status}${errorBody ? ` ${errorBody.slice(0, 500)}` : ''}`,
+      );
+    }
+
+    const data = await response.json();
+    return this.extractAIResponseResult(data);
+  }
+
+  private hasCjkCharacters(value: string): boolean {
+    return /[\u3400-\u9FFF\uF900-\uFAFF]/.test(value);
+  }
+
+  private buildLanguageRepairMessages(messages: AIMessage[], leakedResponse: string): AIMessage[] {
+    return [
+      {
+        role: 'system',
+        content: `${this.russianOutputPolicy}
+Критическая задача исправления: перепиши ответ так, чтобы в нём не было китайских иероглифов, китайского текста, транслитерации или перевода технических названий. Сохрани исходный формат ответа: если был запрошен JSON, верни только валидный JSON; если был запрошен HTML, верни только HTML; иначе верни тот же ответ в Markdown.`,
+      },
+      ...messages,
+      {
+        role: 'assistant',
+        content: leakedResponse,
+      },
+      {
+        role: 'user',
+        content: `В предыдущем ответе есть недопустимый язык. Перепиши его полностью на русском языке. Сохрани английское написание только для технических терминов вроде Rust, REST API, JSON, TypeScript, HTML, CSS. Китайские иероглифы запрещены. Верни только исправленный результат в том же формате.`,
+      },
+    ];
   }
 
   private async callAI(
     messages: AIMessage[],
     temperature = 0.7,
+    maxTokens = this.maxTokens,
   ): Promise<string> {
     try {
-      const response = await fetch(this.apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: this.model,
-          messages,
-          temperature,
-          max_tokens: 2000,
-        }),
-      });
+      const result = await this.requestAI(messages, temperature, maxTokens);
+      const content = result.text;
+      if (!this.hasCjkCharacters(content)) return content;
 
-      if (!response.ok) {
-        throw new Error(`Ollama API error: ${response.status}`);
+      this.logger.warn('AI provider returned CJK characters, retrying with language repair prompt');
+      const repaired = await this.requestAI(
+        this.buildLanguageRepairMessages(messages, content),
+        Math.min(temperature, 0.25),
+        maxTokens,
+      );
+
+      if (this.hasCjkCharacters(repaired.text)) {
+        this.logger.warn('AI language repair still contains CJK characters');
       }
-
-      const data = await response.json();
-      return data.choices?.[0]?.message?.content || '';
+      return repaired.text;
     } catch (error) {
-      this.logger.error('Ошибка вызова Ollama API:', error);
+      if (error instanceof AIConfigurationError) {
+        this.logger.error('AI API не настроен:', error.message);
+        throw new ServiceUnavailableException('AI API не настроен: проверьте AI_API_KEY, AI_MODEL, AI_API_URL и при необходимости AI_PROJECT_ID в .env');
+      }
+      if (error instanceof AIProviderError && [401, 403].includes(error.status)) {
+        this.logger.error('AI API отклонил авторизацию или доступ:', error.message);
+        throw new ServiceUnavailableException('AI API отклонил ключ или доступ. Проверьте AI_API_KEY, AI_PROJECT_ID, headers и роли/права аккаунта у провайдера.');
+      }
+      this.logger.error('Ошибка вызова AI API:', error);
       return this.getFallbackResponse(messages);
     }
+  }
+
+  private async callAIWithImages(
+    messages: AIMessage[],
+    temperature = 0.7,
+    maxTokens = this.maxTokens,
+  ): Promise<AIRequestResult> {
+    try {
+      const result = await this.requestAI(messages, temperature, maxTokens, {
+        enableImageGeneration: this.imageGenerationEnabled && this.useResponsesApi,
+      });
+      if (!this.hasCjkCharacters(result.text)) return result;
+
+      this.logger.warn('AI provider returned CJK characters, retrying text repair prompt');
+      const repaired = await this.requestAI(
+        this.buildLanguageRepairMessages(messages, result.text),
+        Math.min(temperature, 0.25),
+        maxTokens,
+      );
+      return { text: repaired.text, images: result.images };
+    } catch (error) {
+      if (error instanceof AIProviderError && this.imageGenerationEnabled) {
+        this.logger.warn('AI image generation failed, retrying lesson content without images');
+        return { text: await this.callAI(messages, temperature, maxTokens), images: [] };
+      }
+      if (error instanceof AIConfigurationError) {
+        this.logger.error('AI API не настроен:', error.message);
+        throw new ServiceUnavailableException('AI API не настроен: проверьте AI_API_KEY, AI_MODEL, AI_API_URL и при необходимости AI_PROJECT_ID в .env');
+      }
+      throw error;
+    }
+  }
+
+  private stripHtml(value?: string | null): string {
+    if (!value) return '';
+    return value
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private clampText(value: string, maxLength: number): string {
+    if (value.length <= maxLength) return value;
+    return `${value.slice(0, maxLength)}\n...[контекст сокращён, используй видимую часть как приоритетную]`;
+  }
+
+  private safeQuestionCount(count: number, max = 30): number {
+    if (!Number.isFinite(count)) return 5;
+    return Math.min(Math.max(Math.floor(count), 1), max);
+  }
+
+  private extractJsonArray<T>(response: string): T[] | null {
+    const fenced = response.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
+    const source = fenced || response;
+    const jsonMatch = source.match(/\[[\s\S]*\]/);
+    if (!jsonMatch) return null;
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private extractJsonObject<T>(response: string): T | null {
+    const fenced = response.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
+    const source = fenced || response;
+    const jsonMatch = source.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private validateQuestions(
+    questions: GeneratedQuestion[],
+    isSurvey = false,
+  ): GeneratedQuestion[] {
+    return questions
+      .filter((q) => q && typeof q.text === 'string' && q.text.trim())
+      .map((q) => {
+        const type = ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT'].includes(q.type)
+          ? q.type
+          : 'MULTIPLE_CHOICE';
+        const options = type === 'TRUE_FALSE'
+          ? ['Верно', 'Неверно']
+          : type === 'MULTIPLE_CHOICE'
+            ? (Array.isArray(q.options) ? q.options.filter(Boolean).slice(0, 6) : []).slice(0, 6)
+            : [];
+
+        return {
+          text: q.text.trim(),
+          type,
+          options: type === 'MULTIPLE_CHOICE' && options.length < 2
+            ? ['Вариант 1', 'Вариант 2', 'Вариант 3', 'Вариант 4']
+            : options,
+          correctAnswer: isSurvey ? '' : (q.correctAnswer || '').toString(),
+          explanation: (q.explanation || '').toString(),
+        };
+      });
+  }
+
+  async buildAuthoringContext(
+    input: AuthoringContextInput,
+    userId?: string,
+    allowEnrolled = false,
+  ): Promise<AuthoringContextSnapshot | undefined> {
+    const directCourseId = input.courseId || undefined;
+    let courseId = directCourseId;
+    let targetLessonId = input.lessonId;
+    let targetTestId = input.testId;
+
+    if (!courseId && targetLessonId) {
+      const lesson = await this.prisma.lesson.findUnique({
+        where: { id: targetLessonId },
+        select: { id: true, module: { select: { courseId: true } } },
+      });
+      if (!lesson) throw new NotFoundException('Урок не найден');
+      courseId = lesson.module.courseId;
+    }
+
+    if (!courseId && targetTestId) {
+      const test = await this.prisma.test.findUnique({
+        where: { id: targetTestId },
+        select: {
+          id: true,
+          lessonId: true,
+          lesson: { select: { module: { select: { courseId: true } } } },
+        },
+      });
+      if (!test) throw new NotFoundException('Тест не найден');
+      targetLessonId = targetLessonId || test.lessonId || undefined;
+      courseId = test.lesson?.module.courseId;
+    }
+
+    if (!courseId) return undefined;
+
+    const [user, course] = await Promise.all([
+      userId
+        ? this.prisma.user.findUnique({ where: { id: userId }, select: { role: true } })
+        : Promise.resolve(null),
+      this.prisma.course.findUnique({
+        where: { id: courseId },
+        include: {
+          creator: { select: { firstName: true, lastName: true } },
+          coAuthors: { select: { userId: true, fullAccess: true, canManageLessons: true, canManageTests: true, canManageModules: true } },
+          modules: {
+            orderBy: { order: 'asc' },
+            include: {
+              assignments: { orderBy: { order: 'asc' }, select: { title: true, description: true, responseType: true } },
+              lessons: {
+                orderBy: { order: 'asc' },
+                include: {
+                  tests: {
+                    orderBy: { createdAt: 'asc' },
+                    include: {
+                      questions: { orderBy: { order: 'asc' }, take: 12 },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+    ]);
+
+    if (!course) throw new NotFoundException('Курс не найден');
+    if (userId) {
+      const hasCoAuthorAccess = course.coAuthors.some((coAuthor) => (
+        coAuthor.userId === userId
+        && (coAuthor.fullAccess || coAuthor.canManageModules || coAuthor.canManageLessons || coAuthor.canManageTests)
+      ));
+      const enrollment = await this.prisma.enrollment.findUnique({
+        where: { userId_courseId: { userId, courseId: course.id } },
+        select: { id: true },
+      });
+      if (course.creatorId !== userId && user?.role !== 'ADMIN' && !hasCoAuthorAccess && !(allowEnrolled && enrollment)) {
+        throw new ForbiddenException('Нет прав для AI-работы с этим курсом');
+      }
+    }
+
+    let lessonsCount = 0;
+    let testsCount = 0;
+    let questionsCount = 0;
+    let targetLessonTitle: string | undefined;
+    let targetTestTitle: string | undefined;
+
+    const moduleLines = course.modules.map((module, moduleIndex) => {
+      const lessons = module.lessons.map((lesson, lessonIndex) => {
+        lessonsCount += 1;
+        if (lesson.id === targetLessonId) targetLessonTitle = lesson.title;
+        const cleanContent = this.stripHtml(lesson.content);
+        const contentPreview = cleanContent
+          ? ` Материал: ${this.clampText(cleanContent, lesson.id === targetLessonId ? 5000 : 600)}`
+          : ' Материал ещё не заполнен.';
+        const testLines = lesson.tests.map((test) => {
+          testsCount += 1;
+          if (test.id === targetTestId) targetTestTitle = test.title;
+          questionsCount += test.questions.length;
+          const questionsPreview = test.questions
+            .map((q, qi) => `${qi + 1}) ${q.text} [${q.type}]`)
+            .join('; ');
+          return `      Тест: ${test.title} (${test.type}, ${test.status}); вопросов: ${test.questions.length}${questionsPreview ? `. Уже есть: ${questionsPreview}` : ''}`;
+        });
+
+        return [
+          `    ${lessonIndex + 1}. Урок: ${lesson.title}${lesson.id === targetLessonId ? ' [ТЕКУЩИЙ УРОК]' : ''}.`,
+          contentPreview,
+          ...testLines,
+        ].join('\n');
+      });
+
+      const assignmentLines = module.assignments.map((assignment) => (
+        `    Задание: ${assignment.title}${assignment.description ? ` — ${this.stripHtml(assignment.description)}` : ''}`
+      ));
+
+      return [
+        `${moduleIndex + 1}. Модуль: ${module.title}${module.description ? ` — ${module.description}` : ''}`,
+        ...lessons,
+        ...assignmentLines,
+      ].join('\n');
+    });
+
+    const text = this.clampText([
+      'КОНТЕКСТ ВСЕГО КУРСА ДЛЯ AI-АВТОРА',
+      `Курс: ${course.title}`,
+      course.description ? `Описание курса: ${this.stripHtml(course.description)}` : 'Описание курса не заполнено.',
+      `Статус: ${course.status}. Преподаватель: ${course.creator.firstName} ${course.creator.lastName}.`,
+      `Состав: ${course.modules.length} модулей, ${lessonsCount} уроков, ${testsCount} тестов, ${questionsCount} вопросов.`,
+      '',
+      ...moduleLines,
+    ].join('\n'), 22000);
+
+    return {
+      text,
+      courseTitle: course.title,
+      lessonTitle: targetLessonTitle,
+      testTitle: targetTestTitle,
+      totals: {
+        modules: course.modules.length,
+        lessons: lessonsCount,
+        tests: testsCount,
+        questions: questionsCount,
+      },
+    };
   }
 
   private getFallbackResponse(messages: AIMessage[]): string {
@@ -102,20 +661,22 @@ export class AIService {
    */
   async generateChatResponse(
     userMessage: string,
-    context?: { courseTitle?: string; lessonTitle?: string; previousMessages?: AIMessage[] }
+    context?: { courseTitle?: string; lessonTitle?: string; previousMessages?: AIMessage[]; authoringContext?: string }
   ): Promise<string> {
     const contextLines = [
       context?.courseTitle ? `Текущий курс: ${context.courseTitle}` : '',
       context?.lessonTitle ? `Текущий урок: ${context.lessonTitle}` : '',
+      context?.authoringContext ? `\nПолный учебный контекст:\n${context.authoringContext}` : '',
     ].filter(Boolean).join('\n');
 
     const systemPrompt = `You are an AI assistant for the ФокусУма educational platform.
-You MUST ALWAYS respond ONLY in Russian language (Русский). This is a hard requirement – never use English or any other language in your responses.
+${this.russianOutputPolicy}
 Use Markdown formatting: **bold**, *italic*, headings (##, ###), lists (-, 1.), code blocks (\`\`\`language) and inline code (\`).
 Be friendly, supportive, give specific and useful answers. Structure long answers with headings and lists.
+If the course context is provided, rely on it first. If data is missing, say exactly what is missing instead of inventing facts.
 ${contextLines}`;
 
-    const wrappedMessage = `${userMessage}\n\n[Отвечай на русском языке. Respond in Russian.]`;
+    const wrappedMessage = `${userMessage}\n\n[Пиши по-русски. Технические названия, языки программирования, аббревиатуры и идентификаторы оставляй в оригинальном написании.]`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -133,17 +694,23 @@ ${contextLines}`;
     lessonContent: string,
     lessonTitle: string,
     questionCount: number = 5,
-    questionTypes: ('MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'TEXT')[] = ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT']
+    questionTypes: ('MULTIPLE_CHOICE' | 'TRUE_FALSE' | 'TEXT')[] = ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT'],
+    courseContext?: string,
   ): Promise<GeneratedQuestion[]> {
-    const systemPrompt = `You are a test question generator for an educational platform. ALL text content (questions, options, explanations) MUST be in Russian language.
-Create ${questionCount} questions based on the provided study material.
+    const safeCount = this.safeQuestionCount(questionCount);
+    const systemPrompt = `You are a test question generator for an educational platform.
+${this.russianOutputPolicy}
+Create ${safeCount} questions based on the provided study material.
 
 Requirements:
 1. Questions must test understanding of key concepts
-2. Medium difficulty
+2. Mix medium and advanced difficulty
 3. Each question must have an explanation
 4. Question types: ${questionTypes.join(', ')}
-5. ALL text values MUST be written in Russian
+5. Text values must follow the language policy
+6. Avoid duplicates with existing course/test questions in the context
+7. Do not ask about details that are absent from the lesson or course context
+8. For TEXT questions, include a precise reference answer/rubric in correctAnswer
 
 Response format – JSON array:
 [
@@ -156,40 +723,36 @@ Response format – JSON array:
   }
 ]
 
-IMPORTANT: Return ONLY valid JSON array. All string values in Russian.`;
+IMPORTANT: Return ONLY valid JSON array.`;
 
-    const userPrompt = `Урок: "${lessonTitle}"
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Целевой урок: "${lessonTitle}"
 
 Содержимое урока:
-${lessonContent}
+${this.clampText(this.stripHtml(lessonContent), 12000)}
 
-Создай ${questionCount} тестовых вопросов.`;
+Создай ${safeCount} тестовых вопросов.`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.5);
+    const response = await this.callAI(messages, 0.45);
 
-    try {
-      // Пытаемся извлечь JSON из ответа
-      const jsonMatch = response.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        return JSON.parse(jsonMatch[0]) as GeneratedQuestion[];
-      }
-      return this.generateFallbackQuestions(lessonTitle, questionCount);
-    } catch (error) {
-      this.logger.error('Ошибка парсинга вопросов от AI:', error);
-      return this.generateFallbackQuestions(lessonTitle, questionCount);
-    }
+    const parsed = this.extractJsonArray<GeneratedQuestion>(response);
+    if (parsed) return this.validateQuestions(parsed).slice(0, safeCount);
+
+    this.logger.error('Ошибка парсинга вопросов от AI: JSON array not found');
+    return this.generateFallbackQuestions(lessonTitle, safeCount);
   }
 
   async generateQuestionsByPrompt(
     topic: string,
     count: number = 5,
     isSurvey: boolean = false,
+    courseContext?: string,
   ): Promise<GeneratedQuestion[]> {
+    const safeCount = this.safeQuestionCount(count);
     const questionTypes = isSurvey
       ? ['MULTIPLE_CHOICE', 'TRUE_FALSE']
       : ['MULTIPLE_CHOICE', 'TRUE_FALSE', 'TEXT'];
@@ -198,15 +761,19 @@ ${lessonContent}
       ? `\nIMPORTANT: This is a SURVEY, not a test. There are NO correct or incorrect answers. The "correctAnswer" field should be empty string. Questions should ask for opinions, preferences, or experiences.`
       : '';
 
-    const systemPrompt = `You are a test question generator for an educational platform. ALL text content MUST be in Russian language.
-Create ${count} questions on the topic provided by the user.${surveyNote}
+    const systemPrompt = `You are a test question generator for an educational platform.
+${this.russianOutputPolicy}
+Create ${safeCount} questions on the topic provided by the user.${surveyNote}
 
 Requirements:
 1. Questions must be well-formed and relevant to the topic
-2. Medium difficulty
+2. Mix medium and advanced difficulty
 3. Each question must have an explanation
 4. Question types: ${questionTypes.join(', ')}
-5. ALL text values MUST be in Russian
+5. Text values must follow the language policy
+6. If course context is present, align questions with the course goals, terminology, existing lessons and existing tests
+7. Avoid duplicates with existing questions
+8. For TEXT questions, include a precise reference answer/rubric in correctAnswer
 
 Response format – JSON array:
 [
@@ -219,27 +786,22 @@ Response format – JSON array:
   }
 ]
 
-IMPORTANT: Return ONLY valid JSON array. All values in Russian.`;
+IMPORTANT: Return ONLY valid JSON array.`;
 
-    const userPrompt = `Тема: "${topic}"\n\nСоздай ${count} ${isSurvey ? 'вопросов для опроса (без правильных ответов)' : 'тестовых вопросов'}.`;
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Тема: "${topic}"\n\nСоздай ${safeCount} ${isSurvey ? 'вопросов для опроса (без правильных ответов)' : 'тестовых вопросов'}.`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.5);
+    const response = await this.callAI(messages, 0.45);
 
-    try {
-      const jsonMatch = response.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        return JSON.parse(jsonMatch[0]) as GeneratedQuestion[];
-      }
-      return this.generateFallbackQuestions(topic, count);
-    } catch (error) {
-      this.logger.error('Ошибка парсинга вопросов от AI:', error);
-      return this.generateFallbackQuestions(topic, count);
-    }
+    const parsed = this.extractJsonArray<GeneratedQuestion>(response);
+    if (parsed) return this.validateQuestions(parsed, isSurvey).slice(0, safeCount);
+
+    this.logger.error('Ошибка парсинга вопросов от AI: JSON array not found');
+    return this.generateFallbackQuestions(topic, safeCount);
   }
 
   private generateFallbackQuestions(lessonTitle: string, count: number): GeneratedQuestion[] {
@@ -285,7 +847,8 @@ IMPORTANT: Return ONLY valid JSON array. All values in Russian.`;
     correctAnswer: string,
     lessonContext?: string
   ): Promise<TextAnswerEvaluation> {
-    const systemPrompt = `You are an expert at evaluating student answers. You MUST write all text values (feedback, suggestions) in Russian language ONLY.
+    const systemPrompt = `You are an expert at evaluating student answers.
+${this.russianOutputPolicy}
 
 Evaluation criteria:
 1. Correctness – match with the reference answer
@@ -300,7 +863,7 @@ Response format – JSON only:
   "suggestions": ["Рекомендация на русском 1", "Рекомендация на русском 2"]
 }
 
-IMPORTANT: Return ONLY valid JSON without extra text. All string values MUST be in Russian.`;
+IMPORTANT: Return ONLY valid JSON without extra text.`;
 
     const userPrompt = `Вопрос: ${question}
 
@@ -356,8 +919,9 @@ ${lessonContext ? `Контекст урока: ${lessonContext}` : ''}
     const totalCount = testResults.length;
     const percentage = Math.round((correctCount / totalCount) * 100);
 
-    const systemPrompt = `You are an educational consultant. You MUST ALWAYS respond ONLY in Russian language (Русский). Never use English.
-Analyze the student's test results and give personalized recommendations in Russian.
+    const systemPrompt = `You are an educational consultant.
+${this.russianOutputPolicy}
+Analyze the student's test results and give personalized recommendations.
 Use Markdown formatting. Be positive and motivating.
 
 Format:
@@ -372,7 +936,7 @@ Format:
 Детали ответов:
 ${testResults.map((r, i) => `${i + 1}. ${r.isCorrect ? '✓' : '✗'} ${r.question.substring(0, 50)}...`).join('\n')}
 
-Составь рекомендации для студента. [Отвечай на русском языке.]`;
+Составь рекомендации для студента. Пиши по-русски, технические названия оставляй в оригинальном написании.`;
 
     const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -388,7 +952,7 @@ ${testResults.map((r, i) => `${i + 1}. ${r.isCorrect ? '✓' : '✗'} ${r.questi
   ): Promise<string[]> {
     const systemPrompt = `You are a course title expert for an educational platform.
 You MUST respond ONLY with a valid JSON array of strings. No extra text.
-ALL titles MUST be in Russian language (Русский). Never use English.
+${this.russianOutputPolicy}
 Generate 5 unique, engaging, professional course titles.
 Each title should be concise (3-10 words), catchy, and clearly communicate the course subject.
 Vary styles: some formal/academic, some modern/catchy, some descriptive.`;
@@ -436,7 +1000,7 @@ Vary styles: some formal/academic, some modern/catchy, some descriptive.`;
   ): Promise<string[]> {
     const systemPrompt = `You are an expert at writing course descriptions for an educational platform.
 You MUST respond ONLY with a valid JSON array of exactly 2 strings. No extra text.
-ALL descriptions MUST be in Russian language (Русский). Never use English.
+${this.russianOutputPolicy}
 Each description should be 2-4 sentences (50-120 words), engaging, and include:
 - What the student will learn
 - Who the course is for
@@ -479,10 +1043,11 @@ Make the two descriptions differ in style: one more formal/academic, one more en
   async suggestCourseStructure(
     title: string,
     description?: string,
+    courseContext?: string,
   ): Promise<CourseStructureSuggestion[]> {
     const systemPrompt = `You are an expert instructional designer creating course structures for an educational platform.
 You MUST respond ONLY with a valid JSON array of exactly 2 objects. No extra text.
-ALL text MUST be in Russian language (Русский). Never use English.
+${this.russianOutputPolicy}
 
 Each structure object has this format:
 {
@@ -504,13 +1069,14 @@ Each structure object has this format:
 
 Requirements:
 - Generate 2 DIFFERENT structure variants for the same course
-- First variant: more concise (3-4 modules, 2-3 lessons each)
-- Second variant: more detailed (4-6 modules, 3-4 lessons each)
+- First variant: concise but complete (3-5 modules, 2-4 lessons each)
+- Second variant: detailed (5-8 modules, 3-5 lessons each)
 - Each module should have 1 assignment topic
 - Each lesson should have 1 test topic
-- Make the structure logical and progressive (from basics to advanced)`;
+- Make the structure logical and progressive (from basics to advanced)
+- If course context already has modules/lessons, extend the course without duplicating existing content`;
 
-    const userPrompt = `Создай 2 варианта структуры курса "${title}"${description ? `\nОписание: ${description}` : ''}
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай 2 варианта структуры курса "${title}"${description ? `\nОписание: ${description}` : ''}
 
 Верни JSON массив из 2 объектов.`;
 
@@ -519,21 +1085,219 @@ Requirements:
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.7);
-
-    try {
-      const jsonMatch = response.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (Array.isArray(parsed) && parsed.length >= 1) {
-          return parsed.slice(0, 2) as CourseStructureSuggestion[];
-        }
-      }
-    } catch (error) {
-      this.logger.error('Ошибка парсинга структуры от AI:', error);
+    const response = await this.callAI(messages, 0.65);
+    const parsed = this.extractJsonArray<CourseStructureSuggestion>(response);
+    if (parsed && parsed.length >= 1) {
+      return parsed.slice(0, 2).map((structure) => ({
+        label: structure.label || 'Вариант структуры',
+        modules: (structure.modules || []).slice(0, 8).map((module) => ({
+          title: module.title || 'Новый модуль',
+          description: module.description || '',
+          lessons: (module.lessons || []).slice(0, 5).map((lesson) => ({
+            title: lesson.title || 'Новый урок',
+            testTopic: lesson.testTopic || lesson.title || 'Проверка понимания',
+          })),
+          assignmentTopic: module.assignmentTopic || '',
+        })),
+      }));
     }
 
+    this.logger.error('Ошибка парсинга структуры от AI: JSON array not found');
     return this.fallbackStructure(title);
+  }
+
+  async suggestCourseStructureForUser(
+    title: string,
+    description: string | undefined,
+    userId: string,
+    courseId?: string,
+  ): Promise<CourseStructureSuggestion[]> {
+    const context = courseId
+      ? await this.buildAuthoringContext({ courseId }, userId)
+      : undefined;
+    return this.suggestCourseStructure(title, description, context?.text);
+  }
+
+  async generateQuestionsByPromptForUser(
+    topic: string,
+    count: number,
+    isSurvey: boolean,
+    userId: string,
+    input: AuthoringContextInput = {},
+  ): Promise<GeneratedQuestion[]> {
+    const context = await this.buildAuthoringContext(input, userId);
+    return this.generateQuestionsByPrompt(topic, count, isSurvey, context?.text);
+  }
+
+  async generateLessonContentForUser(
+    topic: string,
+    description: string | undefined,
+    userId: string,
+    input: AuthoringContextInput = {},
+  ): Promise<string> {
+    const context = await this.buildAuthoringContext(input, userId);
+    return this.generateLessonContent(topic, description, context?.text);
+  }
+
+  private imageExtensionForMimeType(mimeType: string, buffer?: Buffer): string {
+    if (buffer?.[0] === 0xff && buffer?.[1] === 0xd8 && buffer?.[2] === 0xff) return 'jpg';
+    if (
+      buffer?.[0] === 0x89
+      && buffer?.[1] === 0x50
+      && buffer?.[2] === 0x4e
+      && buffer?.[3] === 0x47
+    ) return 'png';
+    if (
+      buffer?.subarray(0, 4).toString('ascii') === 'RIFF'
+      && buffer?.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) return 'webp';
+    if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') return 'jpg';
+    if (mimeType === 'image/webp') return 'webp';
+    return 'png';
+  }
+
+  private escapeHtmlAttribute(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  private async saveGeneratedImages(images: AIImageArtifact[]): Promise<string[]> {
+    if (!images.length) return [];
+    const uploadDir = join(process.cwd(), 'uploads', 'ai-images');
+    await fs.mkdir(uploadDir, { recursive: true });
+
+    const urls: string[] = [];
+    for (const image of images) {
+      const buffer = Buffer.from(image.base64, 'base64');
+      const extension = this.imageExtensionForMimeType(image.mimeType, buffer);
+      const fileName = `${randomUUID()}.${extension}`;
+      const filePath = join(uploadDir, fileName);
+      await fs.writeFile(filePath, buffer);
+      urls.push(`/uploads/ai-images/${fileName}`);
+    }
+
+    return urls;
+  }
+
+  private buildLessonImageFigure(url: string, topic: string, index: number): string {
+    const alt = this.escapeHtmlAttribute(`Иллюстрация к уроку "${topic}"`);
+    const caption = index === 0
+      ? `Иллюстрация к теме "${this.escapeHtmlAttribute(topic)}"`
+      : `Дополнительная иллюстрация к теме "${this.escapeHtmlAttribute(topic)}"`;
+
+    return [
+      '<figure class="ai-generated-lesson-image">',
+      `<img src="${url}" alt="${alt}" loading="lazy" />`,
+      `<figcaption>${caption}</figcaption>`,
+      '</figure>',
+    ].join('');
+  }
+
+  private injectGeneratedLessonImages(html: string, imageUrls: string[], topic: string): string {
+    if (!imageUrls.length) return html;
+    let result = html;
+
+    imageUrls.forEach((url, index) => {
+      const figure = this.buildLessonImageFigure(url, topic, index);
+      const marker = new RegExp(`\\{\\{AI_IMAGE_${index + 1}\\}\\}|\\[\\[AI_IMAGE_${index + 1}\\]\\]`, 'g');
+      if (marker.test(result)) {
+        result = result.replace(marker, figure);
+      } else if (index === 0) {
+        const firstParagraphEnd = result.indexOf('</p>');
+        if (firstParagraphEnd >= 0) {
+          result = `${result.slice(0, firstParagraphEnd + 4)}${figure}${result.slice(firstParagraphEnd + 4)}`;
+        } else {
+          result = `${figure}${result}`;
+        }
+      } else {
+        result += figure;
+      }
+    });
+
+    return result
+      .replace(/\{\{AI_IMAGE_\d+\}\}/g, '')
+      .replace(/\[\[AI_IMAGE_\d+\]\]/g, '');
+  }
+
+  private shouldGenerateImageByHeuristic(topic: string, description?: string): boolean {
+    const source = `${topic} ${description || ''}`.toLowerCase();
+    return /схем|диаграмм|визуал|иллюстрац|архитектур|процесс|поток|pipeline|flow|sequence|структур|интерфейс|макет/.test(source);
+  }
+
+  private async planLessonImage(
+    topic: string,
+    description: string | undefined,
+    lessonHtml: string,
+  ): Promise<LessonImagePlan> {
+    const systemPrompt = `Ты педагогический арт-директор учебной платформы.
+${this.russianOutputPolicy}
+
+Определи, нужна ли к уроку одна AI-иллюстрация.
+Генерируй изображение только если оно реально помогает понять материал: схема, диаграмма, архитектура, процесс, карта понятий, интерфейсный макет или визуальная аналогия.
+Не генерируй декоративные картинки, логотипы, портреты, мемы, скриншоты реальных продуктов и изображения с большим количеством текста.
+
+Верни только JSON:
+{
+  "shouldGenerate": true/false,
+  "prompt": "детальный промпт для генерации образовательной иллюстрации на русском языке",
+  "caption": "короткая подпись на русском"
+}`;
+
+    const userPrompt = `Тема урока: "${topic}"
+${description ? `Описание: ${description}\n` : ''}
+Фрагмент HTML урока:
+${this.clampText(this.stripHtml(lessonHtml), 5000)}
+
+Реши, нужна ли одна иллюстрация к этому уроку.`;
+
+    const response = await this.callAI([
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ], 0.2, 900);
+
+    const parsed = this.extractJsonObject<LessonImagePlan>(response);
+    if (parsed && typeof parsed.shouldGenerate === 'boolean') {
+      return {
+        shouldGenerate: parsed.shouldGenerate,
+        prompt: (parsed.prompt || '').toString(),
+        caption: (parsed.caption || '').toString(),
+      };
+    }
+
+    if (this.shouldGenerateImageByHeuristic(topic, description)) {
+      return {
+        shouldGenerate: true,
+        prompt: `Образовательная схема для урока "${topic}". Покажи ключевые сущности, связи и поток действий. Чистый современный стиль, без мелкого текста, без логотипов, без реалистичных людей.`,
+        caption: `Визуальная схема к теме "${topic}"`,
+      };
+    }
+
+    return { shouldGenerate: false, prompt: '' };
+  }
+
+  private async generateLessonImage(prompt: string): Promise<AIImageArtifact[]> {
+    if (!this.imageGenerationEnabled || !this.useResponsesApi || !prompt.trim()) return [];
+
+    try {
+      const result = await this.requestAI([
+        {
+          role: 'system',
+          content: `Ты создаёшь одну образовательную иллюстрацию для урока. Обязательно вызови image_generation. Не создавай изображение с большим количеством текста, логотипами, водяными знаками или интерфейсами реальных сервисов.`,
+        },
+        {
+          role: 'user',
+          content: `Сгенерируй одну учебную иллюстрацию по промпту:\n${prompt}`,
+        },
+      ], 0.3, 200, { enableImageGeneration: true });
+
+      return result.images.slice(0, 1);
+    } catch (error) {
+      this.logger.warn('Не удалось сгенерировать изображение для урока:', error);
+      return [];
+    }
   }
 
   private fallbackStructure(title: string): CourseStructureSuggestion[] {
@@ -616,20 +1380,25 @@ Requirements:
     ];
   }
 
-  async generateLessonContent(topic: string, description?: string): Promise<string> {
+  async generateLessonContent(topic: string, description?: string, courseContext?: string): Promise<string> {
     const systemPrompt = `You are an experienced teacher creating study materials. Create lesson content in HTML format.
-ALL content MUST be written in Russian language (Русский). Never use English in the output.
+${this.russianOutputPolicy}
 
 Requirements:
 - Use tags: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <blockquote>, <pre><code>
 - Do NOT use <h1>
-- Structure: introduction, main concepts, examples, conclusion
-- Length: 800-1500 words
-- Language: Russian ONLY
+- Structure: introduction, learning outcomes, main concepts, examples, common mistakes, practice, conclusion
+- Length: 1500-3000 words unless the context clearly requires shorter
+- Language: Russian with original technical names and abbreviations
 - Add code examples if the topic is technical
-- Be specific and practical`;
+- Be specific and practical
+- Align with the course context, previous lessons, terminology and tests
+- Do not duplicate existing lessons; continue the learning path
+- If a visual explanation would significantly improve understanding, use the image_generation tool exactly once and place the marker {{AI_IMAGE_1}} in the HTML where the illustration should appear
+- Generate images only for useful educational visuals: diagrams, concept maps, architecture sketches, process flows, interface mockups, or visual metaphors that clarify the lesson
+- Do not generate decorative images, memes, logos, portraits, screenshots of real products, or images containing large amounts of text`;
 
-    const userPrompt = `Создай содержание урока на тему: "${topic}"${description ? `\n\nДополнительное описание: ${description}` : ''}
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай содержание урока на тему: "${topic}"${description ? `\n\nДополнительное описание: ${description}` : ''}
 
 Верни только HTML-код содержания, без обёртки <html>, <body> и т.д.`;
 
@@ -638,12 +1407,63 @@ Requirements:
       { role: 'user', content: userPrompt },
     ];
 
-    const result = await this.callAI(messages, 0.7);
+    const { text, images } = await this.callAIWithImages(messages, 0.65);
+    let lessonImages = images.slice(0, 1);
+    if (!lessonImages.length) {
+      const imagePlan = await this.planLessonImage(topic, description, text);
+      if (imagePlan.shouldGenerate) {
+        lessonImages = await this.generateLessonImage(imagePlan.prompt);
+      }
+    }
+
+    const imageUrls = await this.saveGeneratedImages(lessonImages);
+    const result = this.injectGeneratedLessonImages(text, imageUrls, topic);
 
     const htmlMatch = result.match(/<h[2-6][\s\S]*$/i);
     if (htmlMatch) return htmlMatch[0];
 
+    if (!result.includes('<') || result.includes('AI-помощник ФокусУма')) {
+      return this.fallbackLessonContent(topic, description);
+    }
+
     return result.includes('<') ? result : `<h2>${topic}</h2><p>${result}</p>`;
   }
-}
 
+  private fallbackLessonContent(topic: string, description?: string): string {
+    const cleanDescription = this.stripHtml(description);
+    return [
+      `<h2>${topic}</h2>`,
+      '<h3>Цели урока</h3>',
+      '<ul>',
+      `<li>Понять ключевые понятия темы "${topic}".</li>`,
+      '<li>Связать новую тему с общей логикой курса.</li>',
+      '<li>Закрепить материал через практические вопросы и самопроверку.</li>',
+      '</ul>',
+      '<h3>Введение</h3>',
+      `<p>${cleanDescription || `В этом уроке рассматривается тема "${topic}" с опорой на уже изученные материалы курса.`}</p>`,
+      '<h3>Основные идеи</h3>',
+      '<p>Разберите тему от простого к сложному: сначала определите базовые термины, затем покажите связи между понятиями и завершите практическим применением.</p>',
+      '<ul>',
+      '<li><strong>Контекст.</strong> Почему тема важна в рамках курса.</li>',
+      '<li><strong>Ключевые элементы.</strong> Какие понятия студент должен уметь объяснить.</li>',
+      '<li><strong>Практика.</strong> Как применить знания в учебной или рабочей ситуации.</li>',
+      '</ul>',
+      '<h3>Пример</h3>',
+      `<p>Предложите студенту мини-кейс по теме "${topic}": описать ситуацию, выделить главную проблему, выбрать решение и объяснить ход рассуждений.</p>`,
+      '<h3>Типичные ошибки</h3>',
+      '<ul>',
+      '<li>Отвечать общими фразами без связи с материалом курса.</li>',
+      '<li>Путать определения и практические следствия.</li>',
+      '<li>Не приводить примеры, когда вопрос требует объяснения.</li>',
+      '</ul>',
+      '<h3>Самопроверка</h3>',
+      '<ol>',
+      `<li>Сформулируйте основную идею темы "${topic}" своими словами.</li>`,
+      '<li>Назовите два примера применения материала.</li>',
+      '<li>Объясните, как эта тема связана с предыдущими уроками курса.</li>',
+      '</ol>',
+      '<h3>Итоги</h3>',
+      '<p>После урока студент должен понимать основные понятия темы, видеть их место в курсе и уметь применять материал в простых практических ситуациях.</p>',
+    ].join('');
+  }
+}

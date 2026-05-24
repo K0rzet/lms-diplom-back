@@ -11,7 +11,7 @@ export class ChatController {
   @Post('send')
   async sendMessage(@Body() sendMessageDto: SendMessageDto, @Request() req) {
     const context = (sendMessageDto.lessonTitle || sendMessageDto.courseTitle)
-      ? { lessonTitle: sendMessageDto.lessonTitle, courseTitle: sendMessageDto.courseTitle }
+      ? { lessonTitle: sendMessageDto.lessonTitle, courseTitle: sendMessageDto.courseTitle, lessonId: sendMessageDto.lessonId, courseId: sendMessageDto.courseId }
       : undefined;
     return this.chatService.sendMessage(sendMessageDto, req.user.userId, context);
   }

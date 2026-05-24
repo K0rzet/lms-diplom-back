@@ -243,8 +243,16 @@ export class CoursesController {
   @Post('lessons/generate-content')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('TEACHER', 'ADMIN')
-  async generateLessonContent(@Body() body: { topic: string; description?: string }) {
-    const content = await this.aiService.generateLessonContent(body.topic, body.description);
+  async generateLessonContent(
+    @Body() body: { topic: string; description?: string; courseId?: string; lessonId?: string },
+    @Request() req,
+  ) {
+    const content = await this.aiService.generateLessonContentForUser(
+      body.topic,
+      body.description,
+      req.user.userId,
+      { courseId: body.courseId, lessonId: body.lessonId },
+    );
     return { content };
   }
 
