@@ -117,6 +117,12 @@ export class TestsController {
     return this.testsService.createQuestion(createQuestionDto, testId, req.user.userId);
   }
 
+  @Delete(':testId/questions')
+  @UseGuards(JwtAuthGuard)
+  deleteAllQuestions(@Param('testId') testId: string, @Request() req) {
+    return this.testsService.deleteAllQuestions(testId, req.user);
+  }
+
   @Post(':id/start')
   @UseGuards(JwtAuthGuard)
   startTest(@Param('id') testId: string, @Request() req) {

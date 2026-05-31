@@ -255,10 +255,6 @@ export class CoursesService {
     if (course.status !== CourseStatus.PUBLISHED) {
       throw new ForbiddenException('Запись возможна только на опубликованные курсы');
     }
-    if (course.creatorId === userId) {
-      throw new ForbiddenException('Преподаватель не может записаться на свой курс');
-    }
-
     const existing = await this.prisma.enrollment.findUnique({
       where: { userId_courseId: { userId, courseId } },
     });

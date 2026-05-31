@@ -14,7 +14,7 @@ export const createMockPrisma = () => ({
   lessonProgress: model('findUnique', 'findMany', 'create', 'update', 'count'),
   lessonAttachment: model('findUnique', 'findMany', 'create', 'delete'),
   test: model('findUnique', 'findFirst', 'findMany', 'create', 'update', 'delete', 'count'),
-  question: model('findMany', 'create', 'update', 'delete'),
+  question: model('findMany', 'create', 'update', 'delete', 'deleteMany'),
   testAttempt: model('findUnique', 'findFirst', 'findMany', 'create', 'update', 'count', 'aggregate'),
   answer: model('findMany', 'findUnique', 'create', 'update'),
   answerFile: model('create'),

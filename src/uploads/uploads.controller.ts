@@ -25,8 +25,9 @@ function generateFilename(_req: unknown, file: Express.Multer.File, cb: (err: Er
   cb(null, `${uniqueSuffix}${ext}`);
 }
 
-const ALLOWED_IMAGE_TYPES = /^image\/(jpeg|png|gif|webp|svg\+xml)$/;
+const ALLOWED_IMAGE_TYPES = /^image\/(jpeg|png|gif|webp)$/;
 const ALLOWED_VIDEO_TYPES = /^video\/(mp4|webm|quicktime|x-msvideo)$/;
+const ALLOWED_DOCUMENT_TYPES = /^(application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document|application\/vnd\.ms-powerpoint|application\/vnd\.openxmlformats-officedocument\.presentationml\.presentation|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|text\/plain|text\/csv)$/;
 
 const imageStorage = diskStorage({
   destination: './uploads/images',
@@ -47,7 +48,7 @@ function imageFileFilter(_req: any, file: Express.Multer.File, cb: (err: Error |
   if (ALLOWED_IMAGE_TYPES.test(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new BadRequestException(`Недопустимый тип файла: ${file.mimetype}. Разрешены: jpg, png, gif, webp, svg`), false);
+    cb(new BadRequestException(`Недопустимый тип файла: ${file.mimetype}. Разрешены: jpg, png, gif, webp`), false);
   }
 }
 
@@ -56,6 +57,14 @@ function videoFileFilter(_req: any, file: Express.Multer.File, cb: (err: Error |
     cb(null, true);
   } else {
     cb(new BadRequestException(`Недопустимый тип файла: ${file.mimetype}. Разрешены: mp4, webm, mov, avi`), false);
+  }
+}
+
+function documentFileFilter(_req: any, file: Express.Multer.File, cb: (err: Error | null, accept: boolean) => void) {
+  if (ALLOWED_DOCUMENT_TYPES.test(file.mimetype)) {
+    cb(null, true);
+  } else {
+    cb(new BadRequestException(`Недопустимый тип файла: ${file.mimetype}. Разрешены: pdf, doc, docx, ppt, pptx, xls, xlsx, txt, csv`), false);
   }
 }
 
@@ -98,6 +107,7 @@ export class UploadsController {
   @UseInterceptors(FileInterceptor('file', {
     storage: documentStorage,
     limits: { fileSize: 50 * 1024 * 1024 },
+    fileFilter: documentFileFilter,
   }))
   uploadDocument(@UploadedFile() file: Express.Multer.File) {
     if (!file) throw new BadRequestException('Файл обязателен');
@@ -111,6 +121,7 @@ export class UploadsController {
   @UseInterceptors(FileInterceptor('file', {
     storage: diskStorage({ destination: './uploads/documents', filename: generateFilename }),
     limits: { fileSize: 100 * 1024 * 1024 },
+    fileFilter: documentFileFilter,
   }))
   attachToLesson(
     @Param('lessonId') lessonId: string,

@@ -124,6 +124,30 @@ describe('CoursesService', () => {
     await expect(service.enroll('missing', student.userId)).rejects.toThrow(NotFoundException);
   });
 
+  it('allows teachers to enroll in published courses for learning', async () => {
+    const learningTeacherId = 'teacher-2';
+    prisma.course.findUnique.mockResolvedValueOnce({
+      id: 'course-1',
+      title: 'React',
+      status: CourseStatus.PUBLISHED,
+      creatorId: teacher.userId,
+      enrollmentType: EnrollmentType.OPEN,
+    });
+    prisma.enrollment.findUnique.mockResolvedValueOnce(null);
+    prisma.enrollment.create.mockResolvedValueOnce({
+      id: 'enrollment-1',
+      course: { title: 'React' },
+    });
+
+    await service.enroll('course-1', learningTeacherId);
+
+    expect(prisma.enrollment.create).toHaveBeenCalledWith({
+      data: { userId: learningTeacherId, courseId: 'course-1' },
+      include: { course: { select: { title: true, description: true } } },
+    });
+    expect(notifications.notifyEnrollment).toHaveBeenCalledWith(learningTeacherId, 'React', 'course-1');
+  });
+
   it('reopens rejected enrollment requests instead of creating duplicates', async () => {
     prisma.course.findUnique.mockResolvedValue({
       id: 'course-2',

@@ -82,7 +82,7 @@ export class CoursesController {
 
   @Post(':id/enroll')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('STUDENT')
+  @Roles('STUDENT', 'TEACHER')
   enroll(@Param('id') courseId: string, @Request() req) {
     return this.coursesService.enroll(courseId, req.user.userId);
   }

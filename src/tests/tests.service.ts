@@ -5,7 +5,12 @@ import { CreateTestDto } from './dto/create-test.dto';
 import { UpdateTestDto } from './dto/update-test.dto';
 import { CreateQuestionDto } from './dto/create-question.dto';
 import { SubmitTestDto } from './dto/submit-test.dto';
-import { TestStatus, QuestionType, TestType, TestAccess } from '@prisma/client';
+import { TestStatus, QuestionType, TestType, TestAccess, UserRole } from '@prisma/client';
+
+interface RequestUser {
+  userId: string;
+  role?: UserRole;
+}
 
 @Injectable()
 export class TestsService {
@@ -24,6 +29,25 @@ export class TestsService {
       throw new ForbiddenException('Нет прав');
     }
     return test;
+  }
+
+  private async checkCanManageTest(testId: string, user: RequestUser) {
+    const test = await this.prisma.test.findUnique({
+      where: { id: testId },
+      include: { lesson: { include: { module: { include: { course: true } } } } },
+    });
+    if (!test) throw new NotFoundException('Тест не найден');
+    if (user.role === UserRole.ADMIN || test.creatorId === user.userId) return test;
+
+    const courseId = test.lesson?.module.course.id;
+    if (courseId) {
+      const coAuthor = await this.prisma.courseCoAuthor.findUnique({
+        where: { courseId_userId: { courseId, userId: user.userId } },
+      });
+      if (coAuthor?.fullAccess || coAuthor?.canManageTests) return test;
+    }
+
+    throw new ForbiddenException('Нет прав');
   }
 
   async create(createTestDto: CreateTestDto, lessonId: string, userId: string) {
@@ -115,6 +139,11 @@ export class TestsService {
     return this.prisma.question.create({
       data: { ...createQuestionDto, testId },
     });
+  }
+
+  async deleteAllQuestions(testId: string, user: RequestUser) {
+    await this.checkCanManageTest(testId, user);
+    return this.prisma.question.deleteMany({ where: { testId } });
   }
 
   async startTest(testId: string, userId: string) {

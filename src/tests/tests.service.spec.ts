@@ -181,6 +181,24 @@ describe('TestsService', () => {
     await expect(service.generateQuestions('lesson-1', 'teacher-1', 3)).resolves.toEqual([{ text: 'Вопрос?' }]);
   });
 
+  it('deletes all questions for users who can manage the test', async () => {
+    prisma.test.findUnique.mockResolvedValue({
+      id: 'test-1',
+      creatorId: 'owner-1',
+      lesson: { module: { course: { id: 'course-1' } } },
+    });
+    prisma.courseCoAuthor.findUnique.mockResolvedValue({
+      fullAccess: false,
+      canManageTests: true,
+    });
+    prisma.question.deleteMany.mockResolvedValue({ count: 3 });
+
+    await expect(service.deleteAllQuestions('test-1', { userId: 'coauthor-1' } as any))
+      .resolves.toEqual({ count: 3 });
+
+    expect(prisma.question.deleteMany).toHaveBeenCalledWith({ where: { testId: 'test-1' } });
+  });
+
   it('protects attempt results and recommendation generation by owner', async () => {
     prisma.testAttempt.findUnique.mockResolvedValueOnce(null);
     await expect(service.getAttemptById('missing', 'student-1')).rejects.toThrow(NotFoundException);

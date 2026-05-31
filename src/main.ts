@@ -1,10 +1,12 @@
 import { NestFactory } from '@nestjs/core';
+import helmet from 'helmet';
 import {
   BadRequestException,
   ValidationError,
   ValidationPipe,
 } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { EmbedService } from './embed/embed.service';
 import { join } from 'path';
@@ -37,6 +39,32 @@ function collectValidationMessages(errors: ValidationError[]): string[] {
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.disable('x-powered-by');
+
+  const securityHeaders = helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        baseUri: ["'self'"],
+        objectSrc: ["'none'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        mediaSrc: ["'self'", 'blob:'],
+        fontSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'", ...TRUSTED_ORIGINS],
+        frameAncestors: ["'self'"],
+      },
+    },
+    crossOriginResourcePolicy: { policy: 'same-site' },
+  });
+
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/docs')) {
+      return next();
+    }
+    return securityHeaders(req, res, next);
+  });
 
   app.use((_req, res, next) => {
     const setHeader = res.setHeader.bind(res);
@@ -105,6 +133,23 @@ async function bootstrap() {
   app.useStaticAssets(join(__dirname, '..', 'uploads'), {
     index: false,
     prefix: '/uploads',
+  });
+
+  const swaggerConfig = new DocumentBuilder()
+    .setTitle('ФокусУма REST API')
+    .setDescription(
+      'Документация REST-интерфейса образовательной платформы ФокусУма',
+    )
+    .setVersion('1.0')
+    .addBearerAuth()
+    .build();
+  const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
+  SwaggerModule.setup('api/docs', app, swaggerDocument, {
+    swaggerOptions: {
+      persistAuthorization: true,
+      tagsSorter: 'alpha',
+      operationsSorter: 'alpha',
+    },
   });
 
   await app.listen(process.env.PORT ?? 3000, '0.0.0.0');

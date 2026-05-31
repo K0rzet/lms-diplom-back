@@ -6,14 +6,24 @@ import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
 
+function getRequiredJwtSecret(configService: ConfigService): string {
+  const secret = configService.get<string>('JWT_SECRET');
+  if (!secret || secret === 'your-super-secret-jwt-key') {
+    throw new Error('JWT_SECRET must be set to a strong non-default value');
+  }
+  return secret;
+}
+
 @Module({
   imports: [
     PassportModule,
     JwtModule.registerAsync({
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET'),
-        signOptions: { expiresIn: configService.get<string>('JWT_EXPIRES_IN') },
+        secret: getRequiredJwtSecret(configService),
+        signOptions: {
+          expiresIn: configService.get<string>('JWT_EXPIRES_IN') ?? '7d',
+        },
       }),
     }),
   ],
