@@ -85,6 +85,10 @@ model User {
   bio       String?  // Описание преподавателя
   avatar    String?  // URL аватара
   isActive  Boolean  @default(true)
+  personalDataConsentAt DateTime?
+  personalDataConsentVersion String?
+  privacyPolicyAcceptedAt DateTime?
+  privacyPolicyVersion String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

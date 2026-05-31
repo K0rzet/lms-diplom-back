@@ -13,7 +13,15 @@ export class AuthService {
   ) {}
 
   async register(registerDto: RegisterDto) {
-    const { email, password, firstName, lastName, role } = registerDto;
+    const {
+      email,
+      password,
+      firstName,
+      lastName,
+      role,
+      personalDataConsentVersion,
+      privacyPolicyVersion,
+    } = registerDto;
     
     const existingUser = await this.prisma.user.findUnique({
       where: { email },
@@ -32,6 +40,10 @@ export class AuthService {
         firstName,
         lastName,
         role,
+        personalDataConsentAt: new Date(),
+        personalDataConsentVersion,
+        privacyPolicyAcceptedAt: new Date(),
+        privacyPolicyVersion,
       },
     });
 

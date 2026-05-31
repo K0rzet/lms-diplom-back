@@ -1,4 +1,4 @@
-import { IsEmail, IsString, MinLength, IsEnum, IsOptional } from 'class-validator';
+import { Equals, IsEmail, IsString, MinLength, IsEnum, IsOptional } from 'class-validator';
 import { UserRole } from '@prisma/client';
 
 export class RegisterDto {
@@ -18,4 +18,13 @@ export class RegisterDto {
   @IsEnum(UserRole)
   @IsOptional()
   role?: UserRole = UserRole.STUDENT;
+
+  @Equals(true)
+  personalDataConsent: boolean;
+
+  @IsString()
+  personalDataConsentVersion: string;
+
+  @IsString()
+  privacyPolicyVersion: string;
 }
