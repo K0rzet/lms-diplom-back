@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
@@ -100,12 +100,21 @@ class AIProviderError extends Error {
   }
 }
 
+class AIInvalidResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AIInvalidResponseError';
+    Object.setPrototypeOf(this, AIInvalidResponseError.prototype);
+  }
+}
+
 @Injectable()
 export class AIService {
   private readonly logger = new Logger(AIService.name);
   private readonly apiUrl: string;
   private readonly model: string;
   private readonly maxTokens: number;
+  private readonly retryCount: number;
   private readonly provider: string;
   private readonly apiKey?: string;
   private readonly projectId?: string;
@@ -157,10 +166,17 @@ export class AIService {
         ? `gpt://${this.projectId}/${configuredModel}`
         : configuredModel;
     this.maxTokens = Number(this.configService.get<string>('AI_MAX_TOKENS') || 7000);
+    this.retryCount = this.parseRetryCount(this.configService.get<string>('AI_RETRY_COUNT'));
     this.imageGenerationEnabled =
       this.configService.get<string>('AI_IMAGE_GENERATION_ENABLED') !== 'false';
     this.imageGenerationSize =
       this.configService.get<string>('AI_IMAGE_GENERATION_SIZE') || '1024x1024';
+  }
+
+  private parseRetryCount(value?: string): number {
+    const parsed = Number(value ?? 3);
+    if (!Number.isFinite(parsed)) return 3;
+    return Math.min(Math.max(Math.floor(parsed), 0), 10);
   }
 
   private parseExtraHeaders(value?: string): Record<string, string> {
@@ -330,6 +346,43 @@ export class AIService {
     return /[\u3400-\u9FFF\uF900-\uFAFF]/.test(value);
   }
 
+  private getRetryAttempts(): number {
+    return this.retryCount + 1;
+  }
+
+  private describeAIError(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    return String(error);
+  }
+
+  private async withAIRetry<T>(
+    scenario: string,
+    operation: () => Promise<T>,
+    fallback: () => T | Promise<T>,
+  ): Promise<T> {
+    const attempts = this.getRetryAttempts();
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        return await operation();
+      } catch (error) {
+        lastError = error;
+        if (attempt < attempts) {
+          this.logger.warn(
+            `${scenario}: попытка ${attempt}/${attempts} не удалась, повторяем. ${this.describeAIError(error)}`,
+          );
+        }
+      }
+    }
+
+    this.logger.error(
+      `${scenario}: все попытки (${attempts}) не удались, используется fallback. ${this.describeAIError(lastError)}`,
+      lastError instanceof Error ? lastError.stack : undefined,
+    );
+    return fallback();
+  }
+
   private buildLanguageRepairMessages(messages: AIMessage[], leakedResponse: string): AIMessage[] {
     return [
       {
@@ -354,34 +407,24 @@ export class AIService {
     temperature = 0.7,
     maxTokens = this.maxTokens,
   ): Promise<string> {
-    try {
-      const result = await this.requestAI(messages, temperature, maxTokens);
-      const content = result.text;
-      if (!this.hasCjkCharacters(content)) return content;
+    const result = await this.requestAI(messages, temperature, maxTokens);
+    const content = result.text.trim();
+    if (!content) throw new AIInvalidResponseError('AI вернул пустой текстовый ответ');
+    if (!this.hasCjkCharacters(content)) return content;
 
-      this.logger.warn('AI provider returned CJK characters, retrying with language repair prompt');
-      const repaired = await this.requestAI(
-        this.buildLanguageRepairMessages(messages, content),
-        Math.min(temperature, 0.25),
-        maxTokens,
-      );
+    this.logger.warn('AI provider returned CJK characters, retrying with language repair prompt');
+    const repaired = await this.requestAI(
+      this.buildLanguageRepairMessages(messages, content),
+      Math.min(temperature, 0.25),
+      maxTokens,
+    );
+    const repairedText = repaired.text.trim();
 
-      if (this.hasCjkCharacters(repaired.text)) {
-        this.logger.warn('AI language repair still contains CJK characters');
-      }
-      return repaired.text;
-    } catch (error) {
-      if (error instanceof AIConfigurationError) {
-        this.logger.error('AI API не настроен:', error.message);
-        throw new ServiceUnavailableException('AI API не настроен: проверьте AI_API_KEY, AI_MODEL, AI_API_URL и при необходимости AI_PROJECT_ID в .env');
-      }
-      if (error instanceof AIProviderError && [401, 403].includes(error.status)) {
-        this.logger.error('AI API отклонил авторизацию или доступ:', error.message);
-        throw new ServiceUnavailableException('AI API отклонил ключ или доступ. Проверьте AI_API_KEY, AI_PROJECT_ID, headers и роли/права аккаунта у провайдера.');
-      }
-      this.logger.error('Ошибка вызова AI API:', error);
-      return this.getFallbackResponse(messages);
+    if (!repairedText) throw new AIInvalidResponseError('AI repair вернул пустой текстовый ответ');
+    if (this.hasCjkCharacters(repairedText)) {
+      throw new AIInvalidResponseError('AI repair still contains CJK characters');
     }
+    return repairedText;
   }
 
   private async callAIWithImages(
@@ -389,30 +432,26 @@ export class AIService {
     temperature = 0.7,
     maxTokens = this.maxTokens,
   ): Promise<AIRequestResult> {
-    try {
-      const result = await this.requestAI(messages, temperature, maxTokens, {
-        enableImageGeneration: this.imageGenerationEnabled && this.useResponsesApi,
-      });
-      if (!this.hasCjkCharacters(result.text)) return result;
+    const result = await this.requestAI(messages, temperature, maxTokens, {
+      enableImageGeneration: this.imageGenerationEnabled && this.useResponsesApi,
+    });
+    const text = result.text.trim();
+    if (!text) throw new AIInvalidResponseError('AI вернул пустой HTML-ответ');
+    if (!this.hasCjkCharacters(text)) return { ...result, text };
 
-      this.logger.warn('AI provider returned CJK characters, retrying text repair prompt');
-      const repaired = await this.requestAI(
-        this.buildLanguageRepairMessages(messages, result.text),
-        Math.min(temperature, 0.25),
-        maxTokens,
-      );
-      return { text: repaired.text, images: result.images };
-    } catch (error) {
-      if (error instanceof AIProviderError && this.imageGenerationEnabled) {
-        this.logger.warn('AI image generation failed, retrying lesson content without images');
-        return { text: await this.callAI(messages, temperature, maxTokens), images: [] };
-      }
-      if (error instanceof AIConfigurationError) {
-        this.logger.error('AI API не настроен:', error.message);
-        throw new ServiceUnavailableException('AI API не настроен: проверьте AI_API_KEY, AI_MODEL, AI_API_URL и при необходимости AI_PROJECT_ID в .env');
-      }
-      throw error;
+    this.logger.warn('AI provider returned CJK characters, retrying text repair prompt');
+    const repaired = await this.requestAI(
+      this.buildLanguageRepairMessages(messages, text),
+      Math.min(temperature, 0.25),
+      maxTokens,
+    );
+    const repairedText = repaired.text.trim();
+
+    if (!repairedText) throw new AIInvalidResponseError('AI repair вернул пустой HTML-ответ');
+    if (this.hasCjkCharacters(repairedText)) {
+      throw new AIInvalidResponseError('AI repair still contains CJK characters');
     }
+    return { text: repairedText, images: result.images };
   }
 
   private stripHtml(value?: string | null): string {
@@ -463,6 +502,92 @@ export class AIService {
     } catch {
       return null;
     }
+  }
+
+  private parseJsonArrayOrThrow<T>(response: string, scenario: string): T[] {
+    const parsed = this.extractJsonArray<T>(response);
+    if (!parsed) throw new AIInvalidResponseError(`${scenario}: JSON array not found`);
+    return parsed;
+  }
+
+  private parseJsonObjectOrThrow<T>(response: string, scenario: string): T {
+    const parsed = this.extractJsonObject<T>(response);
+    if (!parsed) throw new AIInvalidResponseError(`${scenario}: JSON object not found`);
+    return parsed;
+  }
+
+  private parseStringArrayOrThrow(response: string, scenario: string): string[] {
+    const parsed = this.parseJsonArrayOrThrow<unknown>(response, scenario);
+    if (!parsed.every((value): value is string => typeof value === 'string')) {
+      throw new AIInvalidResponseError(`${scenario}: JSON array must contain only strings`);
+    }
+    const values = parsed.map((value) => value.trim()).filter(Boolean);
+    if (!values.length) throw new AIInvalidResponseError(`${scenario}: JSON array is empty`);
+    return values;
+  }
+
+  private normalizeTextEvaluation(raw: TextAnswerEvaluation): TextAnswerEvaluation {
+    if (
+      typeof raw?.isCorrect !== 'boolean'
+      || !Number.isFinite(Number(raw?.score))
+      || typeof raw?.feedback !== 'string'
+      || !Array.isArray(raw?.suggestions)
+    ) {
+      throw new AIInvalidResponseError('AI-оценка: JSON object has invalid schema');
+    }
+
+    return {
+      isCorrect: raw.isCorrect,
+      score: Math.min(Math.max(Number(raw.score), 0), 100),
+      feedback: raw.feedback.trim(),
+      suggestions: raw.suggestions
+        .filter((suggestion) => typeof suggestion === 'string' && suggestion.trim())
+        .map((suggestion) => suggestion.trim()),
+    };
+  }
+
+  private normalizeCourseStructures(raw: CourseStructureSuggestion[]): CourseStructureSuggestion[] {
+    const structures = raw
+      .filter((structure) => structure && Array.isArray(structure.modules))
+      .map((structure) => ({
+        label: (structure.label || 'Вариант структуры').toString(),
+        modules: structure.modules
+          .filter((module) => module && typeof module.title === 'string' && module.title.trim())
+          .slice(0, 8)
+          .map((module) => ({
+            title: module.title.trim(),
+            description: (module.description || '').toString(),
+            lessons: (Array.isArray(module.lessons) ? module.lessons : [])
+              .filter((lesson) => lesson && typeof lesson.title === 'string' && lesson.title.trim())
+              .slice(0, 5)
+              .map((lesson) => ({
+                title: lesson.title.trim(),
+                testTopic: (lesson.testTopic || lesson.title || 'Проверка понимания').toString(),
+              })),
+            assignmentTopic: (module.assignmentTopic || '').toString(),
+          })),
+      }))
+      .filter((structure) => structure.modules.length > 0)
+      .slice(0, 2);
+
+    if (!structures.length) {
+      throw new AIInvalidResponseError('AI-структура курса: JSON array has invalid schema');
+    }
+    return structures;
+  }
+
+  private normalizeLessonHtml(response: string): string {
+    const result = response.trim();
+    if (!result || result.includes('AI-помощник ФокусУма')) {
+      throw new AIInvalidResponseError('AI-урок: ответ не содержит HTML урока');
+    }
+
+    const htmlMatch = result.match(/<h[2-6][\s\S]*$/i);
+    if (htmlMatch) return htmlMatch[0];
+    if (!result.includes('<')) {
+      throw new AIInvalidResponseError('AI-урок: ответ не содержит HTML-разметку');
+    }
+    return result;
   }
 
   private validateQuestions(
@@ -684,7 +809,11 @@ ${contextLines}`;
       { role: 'user', content: wrappedMessage },
     ];
 
-    return this.callAI(messages, 0.7);
+    return this.withAIRetry(
+      'AI-чат',
+      () => this.callAI(messages, 0.7),
+      () => this.getFallbackResponse(messages),
+    );
   }
 
   /**
@@ -737,13 +866,17 @@ ${this.clampText(this.stripHtml(lessonContent), 12000)}
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.45);
-
-    const parsed = this.extractJsonArray<GeneratedQuestion>(response);
-    if (parsed) return this.validateQuestions(parsed).slice(0, safeCount);
-
-    this.logger.error('Ошибка парсинга вопросов от AI: JSON array not found');
-    return this.generateFallbackQuestions(lessonTitle, safeCount);
+    return this.withAIRetry(
+      'AI-генерация вопросов по уроку',
+      async () => {
+        const response = await this.callAI(messages, 0.45);
+        const parsed = this.parseJsonArrayOrThrow<GeneratedQuestion>(response, 'AI-вопросы');
+        const questions = this.validateQuestions(parsed).slice(0, safeCount);
+        if (!questions.length) throw new AIInvalidResponseError('AI-вопросы: нет валидных вопросов');
+        return questions;
+      },
+      () => this.generateFallbackQuestions(lessonTitle, safeCount),
+    );
   }
 
   async generateQuestionsByPrompt(
@@ -795,13 +928,17 @@ IMPORTANT: Return ONLY valid JSON array.`;
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.45);
-
-    const parsed = this.extractJsonArray<GeneratedQuestion>(response);
-    if (parsed) return this.validateQuestions(parsed, isSurvey).slice(0, safeCount);
-
-    this.logger.error('Ошибка парсинга вопросов от AI: JSON array not found');
-    return this.generateFallbackQuestions(topic, safeCount);
+    return this.withAIRetry(
+      'AI-генерация вопросов по теме',
+      async () => {
+        const response = await this.callAI(messages, 0.45);
+        const parsed = this.parseJsonArrayOrThrow<GeneratedQuestion>(response, 'AI-вопросы');
+        const questions = this.validateQuestions(parsed, isSurvey).slice(0, safeCount);
+        if (!questions.length) throw new AIInvalidResponseError('AI-вопросы: нет валидных вопросов');
+        return questions;
+      },
+      () => this.generateFallbackQuestions(topic, safeCount),
+    );
   }
 
   private generateFallbackQuestions(lessonTitle: string, count: number): GeneratedQuestion[] {
@@ -880,18 +1017,15 @@ ${lessonContext ? `Контекст урока: ${lessonContext}` : ''}
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.3);
-
-    try {
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        return JSON.parse(jsonMatch[0]) as TextAnswerEvaluation;
-      }
-      return this.getFallbackEvaluation(studentAnswer);
-    } catch (error) {
-      this.logger.error('Ошибка парсинга оценки от AI:', error);
-      return this.getFallbackEvaluation(studentAnswer);
-    }
+    return this.withAIRetry(
+      'AI-оценка текстового ответа',
+      async () => {
+        const response = await this.callAI(messages, 0.3);
+        const parsed = this.parseJsonObjectOrThrow<TextAnswerEvaluation>(response, 'AI-оценка');
+        return this.normalizeTextEvaluation(parsed);
+      },
+      () => this.getFallbackEvaluation(studentAnswer),
+    );
   }
 
   private getFallbackEvaluation(studentAnswer: string): TextAnswerEvaluation {
@@ -943,7 +1077,11 @@ ${testResults.map((r, i) => `${i + 1}. ${r.isCorrect ? '✓' : '✗'} ${r.questi
       { role: 'user', content: userPrompt },
     ];
 
-    return this.callAI(messages, 0.7);
+    return this.withAIRetry(
+      'AI-рекомендации по тесту',
+      () => this.callAI(messages, 0.7),
+      () => this.getFallbackResponse(messages),
+    );
   }
 
   async suggestCourseTitles(
@@ -966,21 +1104,14 @@ Vary styles: some formal/academic, some modern/catchy, some descriptive.`;
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.8);
-
-    try {
-      const jsonMatch = response.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) {
-          return parsed.slice(0, 5);
-        }
-      }
-    } catch (error) {
-      this.logger.error('Ошибка парсинга заголовков от AI:', error);
-    }
-
-    return this.fallbackTitles(currentTitle || topic || '');
+    return this.withAIRetry(
+      'AI-подбор названий курса',
+      async () => {
+        const response = await this.callAI(messages, 0.8);
+        return this.parseStringArrayOrThrow(response, 'AI-названия курса').slice(0, 5);
+      },
+      () => this.fallbackTitles(currentTitle || topic || ''),
+    );
   }
 
   private fallbackTitles(base: string): string[] {
@@ -1016,21 +1147,14 @@ Make the two descriptions differ in style: one more formal/academic, one more en
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.8);
-
-    try {
-      const jsonMatch = response.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) {
-          return parsed.slice(0, 2);
-        }
-      }
-    } catch (error) {
-      this.logger.error('Ошибка парсинга описаний от AI:', error);
-    }
-
-    return this.fallbackDescriptions(title);
+    return this.withAIRetry(
+      'AI-подбор описаний курса',
+      async () => {
+        const response = await this.callAI(messages, 0.8);
+        return this.parseStringArrayOrThrow(response, 'AI-описания курса').slice(0, 2);
+      },
+      () => this.fallbackDescriptions(title),
+    );
   }
 
   private fallbackDescriptions(title: string): string[] {
@@ -1085,25 +1209,15 @@ Requirements:
       { role: 'user', content: userPrompt },
     ];
 
-    const response = await this.callAI(messages, 0.65);
-    const parsed = this.extractJsonArray<CourseStructureSuggestion>(response);
-    if (parsed && parsed.length >= 1) {
-      return parsed.slice(0, 2).map((structure) => ({
-        label: structure.label || 'Вариант структуры',
-        modules: (structure.modules || []).slice(0, 8).map((module) => ({
-          title: module.title || 'Новый модуль',
-          description: module.description || '',
-          lessons: (module.lessons || []).slice(0, 5).map((lesson) => ({
-            title: lesson.title || 'Новый урок',
-            testTopic: lesson.testTopic || lesson.title || 'Проверка понимания',
-          })),
-          assignmentTopic: module.assignmentTopic || '',
-        })),
-      }));
-    }
-
-    this.logger.error('Ошибка парсинга структуры от AI: JSON array not found');
-    return this.fallbackStructure(title);
+    return this.withAIRetry(
+      'AI-генерация структуры курса',
+      async () => {
+        const response = await this.callAI(messages, 0.65);
+        const parsed = this.parseJsonArrayOrThrow<CourseStructureSuggestion>(response, 'AI-структура курса');
+        return this.normalizeCourseStructures(parsed);
+      },
+      () => this.fallbackStructure(title),
+    );
   }
 
   async suggestCourseStructureForUser(
@@ -1253,51 +1367,63 @@ ${this.clampText(this.stripHtml(lessonHtml), 5000)}
 
 Реши, нужна ли одна иллюстрация к этому уроку.`;
 
-    const response = await this.callAI([
+    const messages: AIMessage[] = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
-    ], 0.2, 900);
+    ];
 
-    const parsed = this.extractJsonObject<LessonImagePlan>(response);
-    if (parsed && typeof parsed.shouldGenerate === 'boolean') {
-      return {
-        shouldGenerate: parsed.shouldGenerate,
-        prompt: (parsed.prompt || '').toString(),
-        caption: (parsed.caption || '').toString(),
-      };
-    }
+    return this.withAIRetry<LessonImagePlan>(
+      'AI-план иллюстрации урока',
+      async () => {
+        const response = await this.callAI(messages, 0.2, 900);
+        const parsed = this.parseJsonObjectOrThrow<LessonImagePlan>(response, 'AI-план иллюстрации');
+        if (typeof parsed.shouldGenerate !== 'boolean') {
+          throw new AIInvalidResponseError('AI-план иллюстрации: JSON object has invalid schema');
+        }
+        return {
+          shouldGenerate: parsed.shouldGenerate,
+          prompt: (parsed.prompt || '').toString(),
+          caption: (parsed.caption || '').toString(),
+        };
+      },
+      () => {
+        if (this.shouldGenerateImageByHeuristic(topic, description)) {
+          return {
+            shouldGenerate: true,
+            prompt: `Образовательная схема для урока "${topic}". Покажи ключевые сущности, связи и поток действий. Чистый современный стиль, без мелкого текста, без логотипов, без реалистичных людей.`,
+            caption: `Визуальная схема к теме "${topic}"`,
+          };
+        }
 
-    if (this.shouldGenerateImageByHeuristic(topic, description)) {
-      return {
-        shouldGenerate: true,
-        prompt: `Образовательная схема для урока "${topic}". Покажи ключевые сущности, связи и поток действий. Чистый современный стиль, без мелкого текста, без логотипов, без реалистичных людей.`,
-        caption: `Визуальная схема к теме "${topic}"`,
-      };
-    }
-
-    return { shouldGenerate: false, prompt: '' };
+        return { shouldGenerate: false, prompt: '', caption: '' };
+      },
+    );
   }
 
   private async generateLessonImage(prompt: string): Promise<AIImageArtifact[]> {
     if (!this.imageGenerationEnabled || !this.useResponsesApi || !prompt.trim()) return [];
 
-    try {
-      const result = await this.requestAI([
-        {
-          role: 'system',
-          content: `Ты создаёшь одну образовательную иллюстрацию для урока. Обязательно вызови image_generation. Не создавай изображение с большим количеством текста, логотипами, водяными знаками или интерфейсами реальных сервисов.`,
-        },
-        {
-          role: 'user',
-          content: `Сгенерируй одну учебную иллюстрацию по промпту:\n${prompt}`,
-        },
-      ], 0.3, 200, { enableImageGeneration: true });
+    return this.withAIRetry(
+      'AI-генерация изображения урока',
+      async () => {
+        const result = await this.requestAI([
+          {
+            role: 'system',
+            content: `Ты создаёшь одну образовательную иллюстрацию для урока. Обязательно вызови image_generation. Не создавай изображение с большим количеством текста, логотипами, водяными знаками или интерфейсами реальных сервисов.`,
+          },
+          {
+            role: 'user',
+            content: `Сгенерируй одну учебную иллюстрацию по промпту:\n${prompt}`,
+          },
+        ], 0.3, 200, { enableImageGeneration: true });
 
-      return result.images.slice(0, 1);
-    } catch (error) {
-      this.logger.warn('Не удалось сгенерировать изображение для урока:', error);
-      return [];
-    }
+        if (!result.images.length) {
+          throw new AIInvalidResponseError('AI-изображение: провайдер не вернул изображение');
+        }
+        return result.images.slice(0, 1);
+      },
+      () => [],
+    );
   }
 
   private fallbackStructure(title: string): CourseStructureSuggestion[] {
@@ -1407,26 +1533,33 @@ Requirements:
       { role: 'user', content: userPrompt },
     ];
 
-    const { text, images } = await this.callAIWithImages(messages, 0.65);
-    let lessonImages = images.slice(0, 1);
-    if (!lessonImages.length) {
-      const imagePlan = await this.planLessonImage(topic, description, text);
+    const generated = await this.withAIRetry(
+      'AI-генерация HTML урока',
+      async () => {
+        const result = await this.callAIWithImages(messages, 0.65);
+        return {
+          html: this.normalizeLessonHtml(result.text),
+          images: result.images.slice(0, 1),
+          isFallback: false,
+        };
+      },
+      () => ({
+        html: this.fallbackLessonContent(topic, description),
+        images: [],
+        isFallback: true,
+      }),
+    );
+
+    let lessonImages = generated.images;
+    if (!generated.isFallback && !lessonImages.length) {
+      const imagePlan = await this.planLessonImage(topic, description, generated.html);
       if (imagePlan.shouldGenerate) {
         lessonImages = await this.generateLessonImage(imagePlan.prompt);
       }
     }
 
     const imageUrls = await this.saveGeneratedImages(lessonImages);
-    const result = this.injectGeneratedLessonImages(text, imageUrls, topic);
-
-    const htmlMatch = result.match(/<h[2-6][\s\S]*$/i);
-    if (htmlMatch) return htmlMatch[0];
-
-    if (!result.includes('<') || result.includes('AI-помощник ФокусУма')) {
-      return this.fallbackLessonContent(topic, description);
-    }
-
-    return result.includes('<') ? result : `<h2>${topic}</h2><p>${result}</p>`;
+    return this.injectGeneratedLessonImages(generated.html, imageUrls, topic);
   }
 
   private fallbackLessonContent(topic: string, description?: string): string {
