@@ -35,7 +35,7 @@ import { SearchModule } from './search/search.module';
     ]),
     ServeStaticModule.forRoot({
       rootPath: join(__dirname, '..', '..', 'lms-diplom-front', 'dist'),
-      exclude: ['/uploads*'],
+      exclude: ['/api*', '/uploads*'],
     }),
     PrismaModule,
     AIModule,

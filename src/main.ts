@@ -41,6 +41,13 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.disable('x-powered-by');
 
+  app.use((req, _res, next) => {
+    if (req.url.startsWith('/api/') && !req.url.startsWith('/api/docs')) {
+      req.url = req.url.slice('/api'.length);
+    }
+    next();
+  });
+
   const securityHeaders = helmet({
     contentSecurityPolicy: {
       directives: {
