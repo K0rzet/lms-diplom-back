@@ -35,19 +35,11 @@ export class RegisterDto {
   personalDataConsent: boolean;
 
   @IsString({
-    message:
-      'Версия согласия на обработку персональных данных должна быть строкой',
-  })
-  @IsNotEmpty({
     message: 'Не передана версия согласия на обработку персональных данных',
   })
   personalDataConsentVersion: string;
 
   @IsString({
-    message:
-      'Версия политики обработки персональных данных должна быть строкой',
-  })
-  @IsNotEmpty({
     message: 'Не передана версия политики обработки персональных данных',
   })
   privacyPolicyVersion: string;
