@@ -1,5 +1,9 @@
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
+import {
+  BadRequestException,
+  ValidationError,
+  ValidationPipe,
+} from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { EmbedService } from './embed/embed.service';
@@ -13,12 +17,33 @@ const TRUSTED_ORIGINS = [
   'https://tauri.localhost',
 ];
 
+function collectValidationMessages(errors: ValidationError[]): string[] {
+  const messages: string[] = [];
+
+  const collect = (error: ValidationError) => {
+    if (error.constraints) {
+      messages.push(...Object.values(error.constraints));
+    }
+
+    error.children?.forEach(collect);
+  };
+
+  errors.forEach(collect);
+
+  return messages.length > 0
+    ? Array.from(new Set(messages))
+    : ['Проверьте корректность заполнения формы'];
+}
+
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
   app.use((_req, res, next) => {
     const setHeader = res.setHeader.bind(res);
-    res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+    res.setHeader = ((
+      name: string,
+      value: number | string | readonly string[],
+    ) => {
       if (name.toLowerCase() === 'set-cookie') {
         return res;
       }
@@ -26,7 +51,10 @@ async function bootstrap() {
     }) as typeof res.setHeader;
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    res.setHeader(
+      'Permissions-Policy',
+      'geolocation=(), microphone=(), camera=()',
+    );
     next();
   });
 
@@ -35,6 +63,8 @@ async function bootstrap() {
       whitelist: true,
       forbidNonWhitelisted: true,
       transform: true,
+      exceptionFactory: (errors) =>
+        new BadRequestException(collectValidationMessages(errors)),
     }),
   );
 
