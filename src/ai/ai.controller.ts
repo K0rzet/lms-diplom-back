@@ -36,7 +36,7 @@ export class AIController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('TEACHER', 'ADMIN')
   async suggestStructure(
-    @Body() body: { title: string; description?: string; courseId?: string },
+    @Body() body: { title: string; description?: string; courseId?: string; prompt?: string },
     @Request() req,
   ): Promise<{ structures: CourseStructureSuggestion[] }> {
     const structures = await this.aiService.suggestCourseStructureForUser(
@@ -44,6 +44,7 @@ export class AIController {
       body.description,
       req.user.userId,
       body.courseId,
+      body.prompt,
     );
     return { structures };
   }

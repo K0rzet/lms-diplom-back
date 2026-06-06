@@ -1168,6 +1168,7 @@ Make the two descriptions differ in style: one more formal/academic, one more en
     title: string,
     description?: string,
     courseContext?: string,
+    prompt?: string,
   ): Promise<CourseStructureSuggestion[]> {
     const systemPrompt = `You are an expert instructional designer creating course structures for an educational platform.
 You MUST respond ONLY with a valid JSON array of exactly 2 objects. No extra text.
@@ -1200,7 +1201,7 @@ Requirements:
 - Make the structure logical and progressive (from basics to advanced)
 - If course context already has modules/lessons, extend the course without duplicating existing content`;
 
-    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай 2 варианта структуры курса "${title}"${description ? `\nОписание: ${description}` : ''}
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай 2 варианта структуры курса "${title}"${description ? `\nОписание: ${description}` : ''}${prompt?.trim() ? `\n\nДополнительный контекст и требования преподавателя:\n${prompt.trim()}` : ''}
 
 Верни JSON массив из 2 объектов.`;
 
@@ -1225,11 +1226,12 @@ Requirements:
     description: string | undefined,
     userId: string,
     courseId?: string,
+    prompt?: string,
   ): Promise<CourseStructureSuggestion[]> {
     const context = courseId
       ? await this.buildAuthoringContext({ courseId }, userId)
       : undefined;
-    return this.suggestCourseStructure(title, description, context?.text);
+    return this.suggestCourseStructure(title, description, context?.text, prompt);
   }
 
   async generateQuestionsByPromptForUser(
@@ -1248,9 +1250,10 @@ Requirements:
     description: string | undefined,
     userId: string,
     input: AuthoringContextInput = {},
+    prompt?: string,
   ): Promise<string> {
     const context = await this.buildAuthoringContext(input, userId);
-    return this.generateLessonContent(topic, description, context?.text);
+    return this.generateLessonContent(topic, description, context?.text, prompt);
   }
 
   private imageExtensionForMimeType(mimeType: string, buffer?: Buffer): string {
@@ -1506,7 +1509,7 @@ ${this.clampText(this.stripHtml(lessonHtml), 5000)}
     ];
   }
 
-  async generateLessonContent(topic: string, description?: string, courseContext?: string): Promise<string> {
+  async generateLessonContent(topic: string, description?: string, courseContext?: string, prompt?: string): Promise<string> {
     const systemPrompt = `You are an experienced teacher creating study materials. Create lesson content in HTML format.
 ${this.russianOutputPolicy}
 
@@ -1524,7 +1527,7 @@ Requirements:
 - Generate images only for useful educational visuals: diagrams, concept maps, architecture sketches, process flows, interface mockups, or visual metaphors that clarify the lesson
 - Do not generate decorative images, memes, logos, portraits, screenshots of real products, or images containing large amounts of text`;
 
-    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай содержание урока на тему: "${topic}"${description ? `\n\nДополнительное описание: ${description}` : ''}
+    const userPrompt = `${courseContext ? `${courseContext}\n\n` : ''}Создай содержание урока на тему: "${topic}"${description ? `\n\nДополнительное описание: ${description}` : ''}${prompt?.trim() ? `\n\nДополнительный контекст и требования преподавателя:\n${prompt.trim()}` : ''}
 
 Верни только HTML-код содержания, без обёртки <html>, <body> и т.д.`;
 
